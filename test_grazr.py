@@ -5240,6 +5240,7 @@ class ExtraUsageStatuslineTest(EnrolledPairFixture):
     def setUp(self):
         super().setUp()
         self.write_account_snapshot("uuid-personal", 5)
+        self.write_config('ACCOUNTS="work personal"\nEXTRA_USAGE_FALLBACK=1\n')
 
     def login_with(self, reason, present=True):
         config = {"oauthAccount": {"accountUuid": "uuid-work"}}
@@ -5288,10 +5289,54 @@ class ExtraUsageStatuslineTest(EnrolledPairFixture):
         self.assertEqual(self.stored("uuid-work")["extra_usage"]["reason"], "org_spend_cap_reached")
 
     def test_dry_run_only_logs_it(self):
-        self.write_config('ACCOUNTS="work personal"\nDRY_RUN=1\n')
+        self.write_config('ACCOUNTS="work personal"\nDRY_RUN=1\nEXTRA_USAGE_FALLBACK=1\n')
         self.login_with("org_spend_cap_reached")
         _, printed = self.run_statusline()
         self.assertEqual(self.rotations, [])
+
+    def test_it_is_off_unless_the_setting_turns_it_on(self):
+        self.write_config('ACCOUNTS="work personal"\n')
+        self.login_with("org_spend_cap_reached")
+
+        self.run_statusline()
+
+        self.assertEqual(self.rotations, [])
+        self.assertNotIn("extra_usage", self.stored("uuid-work"))
+
+    def test_the_setting_is_read_from_the_config(self):
+        path = os.path.join(self.state_dir, "config.env")
+        self.write_config("ENABLED=1\n")
+        self.assertFalse(grazr.load_config(path).extra_usage_fallback)
+        self.write_config("EXTRA_USAGE_FALLBACK=1\n")
+        self.assertTrue(grazr.load_config(path).extra_usage_fallback)
+
+    def test_a_reason_cached_before_the_first_turn_after_a_swap_is_not_this_accounts(self):
+        """A pane still on the account that was left can rewrite the shared
+        reason just after the swap. It is ignored until the first turn on the
+        account, and read from the next reading on."""
+        accounts.mark_first_reading_due(self.runtime().paths, "uuid-work")
+        self.login_with("org_spend_cap_reached")
+
+        self.run_statusline(used=50)
+
+        self.assertNotIn("extra_usage", self.stored("uuid-work"))
+        self.assertFalse(accounts.first_reading_due(self.runtime().paths, "uuid-work"))
+
+        self.run_statusline(used=51)
+
+        self.assertEqual(self.stored("uuid-work")["extra_usage"]["reason"], "org_spend_cap_reached")
+
+    def test_a_capped_account_does_not_move_to_a_signed_out_one(self):
+        """The fallback's target gets the same check as any other: with its
+        saved login no use, grazr stays put and says so."""
+        self.parked["uuid-personal"] = SIGNED_OUT
+        self.login_with("org_spend_cap_reached")
+
+        self.run_statusline()
+
+        self.assertEqual(self.rotations, [])
+        with open(os.path.join(self.state_dir, "grazr.log")) as handle:
+            self.assertIn("Skipped personal", handle.read())
 
 if __name__ == "__main__":
     unittest.main()

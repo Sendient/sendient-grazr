@@ -4,6 +4,16 @@ Notable changes to *grazr*, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the versions
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- `EXTRA_USAGE_FALLBACK=1`, off by default: when every account is low and the
+  one in use has spent its paid extra usage, move to one whose is not known to
+  be spent. It can spend money on another seat, so it must be turned on. The
+  reason Claude caches is ignored until the first turn after a swap. By
+  StephenBrowettSendient, upstream pull request 15.
+
 ## 0.6.1-sendient.1 - 2026-12-16
 
 The first release of the Sendient fork, on top of upstream 0.6.0. The version

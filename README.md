@@ -219,6 +219,32 @@ threshold is higher than it needs to be. After a swap it logs the first reading
 on the new account next to what that account had when it was parked. The drop
 is what the swap cost: a token refresh and a cold prompt cache on every pane.
 
+### Extra usage fallback
+
+Off by default. On a Team plan with extra usage turned on, Claude keeps going
+on paid extra usage once the included usage is low, until the member's spend
+cap runs out, and then every request fails. With `EXTRA_USAGE_FALLBACK=1`, and
+only when every account is already below its thresholds, *grazr* moves a
+capped account to the one with the most included usage left whose extra usage
+is not known to be spent. It never moves into a capped account, never into one
+that keeps a reserve of its own, and the normal rules take over when a window
+resets.
+
+**This can spend money on another seat.** Without it, *grazr* stays on the
+capped account and you stop at its cap. With it, you carry on until the next
+account's cap, and that account may have a high one or none.
+
+How it knows: after each response Claude stores the server's reason for
+refusing extra usage in `~/.claude.json`, and *grazr* records it against the
+account in use. A mark lasts until the first of the next month (UTC), which is
+a guess, since Claude does not store when a cap resets, or until a reading
+shows extra usage available again. A reason that covers the whole organisation
+marks every account in it. The reason is ignored until the first turn after a
+swap, since a pane still on the old account can write it just after one. A
+pane that does so later can still leave a wrong mark on the account in use,
+until its next response clears it. It assumes Claude runs the status line
+after a refused request; if it does not, nothing is marked and nothing moves.
+
 ### Turn Herdr's toasts on
 
 **Herdr toasts are off by default**, so *grazr*'s notification will not show

@@ -33,8 +33,8 @@ import stores
 # threshold a parked account needs before going back for its week is worth a swap.
 Config = namedtuple(
     "Config",
-    "thresholds accounts enabled dry_run account_thresholds return_margin",
-    defaults=({}, core.RETURN_MARGIN),
+    "thresholds accounts enabled dry_run account_thresholds return_margin extra_usage_fallback",
+    defaults=({}, core.RETURN_MARGIN, False),
 )
 
 Runtime = namedtuple("Runtime", "paths store state_dir config")
@@ -56,10 +56,15 @@ ACCOUNTS=""
 
 ENABLED=1
 DRY_RUN=0                # 1 = log the decision, do not swap
+
+# 1 = when every account is low and the one in use has spent its paid extra
+# usage, move to one whose is not known to be spent. That spends paid usage on
+# another seat. Off unless you turn it on.
+EXTRA_USAGE_FALLBACK=0
 """
 
 _THRESHOLD_KEYS = {"REMAINING_SESSION": ("session", 15), "REMAINING_WEEKLY": ("weekly", 10)}
-_FLAG_KEYS = (("ENABLED", True), ("DRY_RUN", False))
+_FLAG_KEYS = (("ENABLED", True), ("DRY_RUN", False), ("EXTRA_USAGE_FALLBACK", False))
 # A margin past half the window would rule out going back for good.
 RETURN_MARGIN_CEILING = 50
 
@@ -241,7 +246,9 @@ def act_on(decision, runtime, active_id, limits, enrolled=(), now=None):
         why = ", its week ends sooner"
     else:
         why = ""
-    if low and active_id in core.capped(accounts.extra_usage_marks(paths, enrolled), now):
+    if low and config.extra_usage_fallback and active_id in core.capped(
+        accounts.extra_usage_marks(paths, enrolled), now
+    ):
         why += ", and its extra usage is spent"
     line = "Rotated %s -> %s%s%s" % (name_of(active_id), name_of(next_id), why, note or "")
     shown = notify(
@@ -464,6 +471,7 @@ def load_config(path):
         dry_run=flags[1],
         account_thresholds=account_thresholds,
         return_margin=return_margin,
+        extra_usage_fallback=flags[2],
     )
 
 
@@ -590,13 +598,18 @@ def statusline(runtime=None, payload=None, spawn=subprocess.run, detach=None):
         # lack a window that ran out while the account was parked. Either can
         # be the first payload after a swap. Only a reading that lowers a
         # window or opens one is a turn on the new account.
-        if core.moved(previous, limits) and accounts.first_reading_due(paths, active):
+        arriving = accounts.first_reading_due(paths, active)
+        if core.moved(previous, limits) and arriving:
             _log(state_dir, now, "First reading on %s after the swap: %s" % (name, _cost(previous, limits)))
             accounts.mark_first_reading_due(paths, active, due=False)
         accounts.record_snapshot(paths, active, limits)
-        present, reason = claude.extra_usage_reason(paths)
-        if present:
-            accounts.record_extra_usage(paths, active, reason, now)
+        # Until the first turn on the account a swap installed, the cached
+        # reason may be the one a pane still on the account left wrote just
+        # after the swap, so it is not read as this account's.
+        if config.extra_usage_fallback and not arriving:
+            present, reason = claude.extra_usage_reason(paths)
+            if present:
+                accounts.record_extra_usage(paths, active, reason, now)
         # A parked account is the one grazr chose to leave, so what its window
         # had left when it ran out is the number that says whether leaving was
         # right. Nobody reads for it, so its record is checked here instead,
@@ -754,12 +767,16 @@ def decide(runtime=None):
         enrolled = accounts.load(paths, config.accounts)
         per_account = _per_account(config, enrolled)
         skips, forced = [], False
+        capped = (
+            core.capped(accounts.extra_usage_marks(paths, enrolled), now)
+            if config.extra_usage_fallback else frozenset()
+        )
         try:
             decision, skipped = _without_unusable(
                 store, enrolled,
                 lambda candidates: core.decide(
                     limits, active, candidates, now, config.thresholds, per_account, config.return_margin,
-                    core.capped(accounts.extra_usage_marks(paths, enrolled), now),
+                    capped,
                 ),
                 claude.pending_swap_target(paths, active),
             )
