@@ -1362,6 +1362,60 @@ class RotateTest(unittest.TestCase):
         self.assertEqual(json.loads(self.store.live)["claudeAiOauth"]["accessToken"], "personal")
         self.assertFalse(os.path.exists(os.path.join(self.accounts_dir, claude.SWAP_MARKER)))
 
+    def test_enrolling_the_arriving_account_again_before_the_retry_does_not_lose_the_kept_copy(self):
+        """The marker remembers the refresh expiry of the login it installed, so
+        a new saved copy of that account does not make the live login look like
+        someone else's."""
+        self.kept_copy_swap("after_write_live")
+        self.store.parked["uuid-personal"] = _login(
+            access="personal-again", refresh_at=self.KEPT_PERSONAL_EXPIRY + 900_000_000
+        )
+
+        self.run_rotate()
+
+        self.assertEqual(self.store.parked["uuid-work"], self.good)
+        with open(self.config_path) as handle:
+            self.assertEqual(json.load(handle)["oauthAccount"]["accountUuid"], "uuid-personal")
+
+    def test_a_marker_without_the_arriving_expiry_falls_back_to_the_saved_copy(self):
+        self.kept_copy_swap("after_write_live")
+        marker = os.path.join(self.accounts_dir, claude.SWAP_MARKER)
+        with open(marker) as handle:
+            recorded = json.load(handle)
+        recorded.pop("arrives", None)
+        with open(marker, "w") as handle:
+            json.dump(recorded, handle)
+        self.store.live = _login(access="personal-refreshed", refresh_at=self.KEPT_PERSONAL_EXPIRY + 5)
+
+        self.run_rotate()
+
+        self.assertEqual(self.store.parked["uuid-work"], self.good)
+
+    def test_an_interrupted_swap_is_finished_by_a_swap_to_another_account_when_the_saved_login_is_gone(self):
+        """The arriving login did get installed, and its saved copy was
+        removed. Another swap still writes the identity that goes with it."""
+        self.write_account("uuid-third", {"name": "third", "oauthAccount": {"accountUuid": "uuid-third"}})
+        self.store.parked["uuid-third"] = _login(access="third")
+        self.kept_copy_swap("after_write_live")
+        del self.store.parked["uuid-personal"]
+
+        with self.assertRaises(RuntimeError) as finished:
+            claude.rotate(self.paths, self.store, "uuid-work", "uuid-third", None)
+
+        self.assertIn("Finished a swap to uuid-personal", str(finished.exception))
+        with open(self.config_path) as handle:
+            self.assertEqual(json.load(handle)["oauthAccount"]["accountUuid"], "uuid-personal")
+        self.assertEqual(self.store.parked["uuid-work"], self.good)
+
+    def test_an_arrival_with_an_expiry_no_date_holds_still_swaps(self):
+        self.store.parked["uuid-personal"] = json.dumps(
+            {"claudeAiOauth": {"accessToken": "p", "refreshTokenExpiresAt": 1e100}}
+        )
+
+        self.run_rotate()
+
+        self.assertEqual(json.loads(self.store.live)["claudeAiOauth"]["accessToken"], "p")
+
     def test_a_live_login_that_cannot_be_told_apart_is_refused(self):
         """Without a refresh expiry on both sides there is no telling a refresh
         of the arrival from a new sign-in, so nothing is parked."""
@@ -1405,6 +1459,332 @@ class RotateTest(unittest.TestCase):
         with mock.patch.object(claude, "_merge_oauth_account", side_effect=OSError("killed")):
             with self.assertRaises(OSError):
                 self.run_rotate()
+
+
+    def mislabelled(self, live_expiry, live_access="live", personal_expiry=None):
+        """The label says work, but the live login is personal's."""
+        self.store.live = _login(access=live_access, refresh_at=live_expiry)
+        self.store.parked["uuid-work"] = _login(access="work", refresh_at=self.WORK_EXPIRY)
+        self.store.parked["uuid-personal"] = _login(
+            access="personal", refresh_at=personal_expiry or self.PERSONAL_EXPIRY
+        )
+
+    def refused_for_a_mismatch(self):
+        with self.assertRaises(RuntimeError) as refused:
+            self.run_rotate()
+        self.assertEqual(self.store.events, [])
+        return str(refused.exception)
+
+    def test_a_live_login_that_is_another_accounts_is_refused(self):
+        self.mislabelled(self.PERSONAL_EXPIRY, live_access="personal")
+        self.store.parked["uuid-personal"] = self.store.live
+
+        message = self.refused_for_a_mismatch()
+
+        self.assertIn("work", message)
+        self.assertIn("personal", message)
+        self.assertEqual(self.store.parked["uuid-work"], _login(access="work", refresh_at=self.WORK_EXPIRY))
+
+    def test_a_refreshed_login_is_still_known_by_its_refresh_expiry(self):
+        """Claude refreshes the access token, so the live copy stops matching
+        the parked one. The refresh expiry moves by a few milliseconds."""
+        self.mislabelled(self.PERSONAL_EXPIRY + 4, live_access="refreshed")
+
+        self.assertIn("personal", self.refused_for_a_mismatch())
+
+    def test_the_tolerance_is_a_second_each_way(self):
+        for shift, refused in ((1000, True), (-1000, True), (1001, False), (-1001, False)):
+            with self.subTest(shift=shift):
+                self.store.events.clear()
+                self.mislabelled(self.PERSONAL_EXPIRY + shift)
+                if refused:
+                    self.refused_for_a_mismatch()
+                else:
+                    self.run_rotate()
+                    self.assertEqual(self.store.events[0][:2], ("write_parked", "uuid-work"))
+                self.setUp()
+
+    def test_a_live_login_matching_no_account_carries_on(self):
+        self.mislabelled(2_450_000_000_000)
+
+        self.run_rotate()
+
+        self.assertEqual(self.store.events[0][:2], ("write_parked", "uuid-work"))
+
+    def test_the_other_saved_logins_are_read_before_the_locks_are_taken(self):
+        """Each keychain read can run to its timeout, and the locks count as
+        abandoned after a minute."""
+        self.write_account("uuid-third", {"name": "third", "oauthAccount": {"accountUuid": "uuid-third"}})
+        self.mislabelled(2_450_000_000_000)
+        self.store.parked["uuid-third"] = _login(access="third", refresh_at=2_460_000_000_000)
+        held = []
+        real = self.store.read_parked
+
+        def spying(identifier):
+            held.append((identifier, os.path.exists(self.config_path + ".lock")))
+            return real(identifier)
+
+        self.store.read_parked = spying
+
+        self.run_rotate()
+
+        self.assertIn(("uuid-third", False), held)
+        self.assertNotIn(("uuid-third", True), held)
+
+    def test_one_unreadable_saved_login_is_no_evidence_either_way(self):
+        self.write_account("uuid-third", {"name": "third", "oauthAccount": {"accountUuid": "uuid-third"}})
+        self.mislabelled(2_450_000_000_000)
+        real = self.store.read_parked
+
+        def failing(identifier):
+            if identifier == "uuid-third":
+                raise RuntimeError("The keychain did not answer within 15s")
+            return real(identifier)
+
+        self.store.read_parked = failing
+
+        self.run_rotate()
+
+        self.assertEqual(self.store.events[0][:2], ("write_parked", "uuid-work"))
+
+    def test_an_unreadable_slot_does_not_hide_a_mismatch_with_a_readable_one(self):
+        self.write_account("uuid-third", {"name": "third", "oauthAccount": {"accountUuid": "uuid-third"}})
+        self.mislabelled(self.PERSONAL_EXPIRY + 1)
+        real = self.store.read_parked
+
+        def failing(identifier):
+            if identifier == "uuid-third":
+                raise RuntimeError("The keychain refused to read the credential")
+            return real(identifier)
+
+        self.store.read_parked = failing
+
+        self.assertIn("personal", self.refused_for_a_mismatch())
+
+    def test_a_mismatch_says_which_accounts_so_a_caller_can_tell_the_person(self):
+        self.mislabelled(self.PERSONAL_EXPIRY)
+
+        with self.assertRaises(claude.LabelMismatch) as refused:
+            self.run_rotate()
+
+        self.assertEqual((refused.exception.labelled, refused.exception.matched), ("uuid-work", "uuid-personal"))
+
+    def set_label(self, identifier):
+        with open(self.config_path) as handle:
+            config = json.load(handle)
+        config["oauthAccount"] = {"accountUuid": identifier}
+        with open(self.config_path, "w") as handle:
+            json.dump(config, handle)
+
+    def test_a_label_that_changes_while_grazr_prepares_refuses_before_any_write(self):
+        """`claude auth login` can switch the account between the read of the
+        label and the locks. The next message decides afresh."""
+        self.write_account("uuid-third", {"name": "third", "oauthAccount": {"accountUuid": "uuid-third"}})
+        self.mislabelled(2_450_000_000_000)
+        self.store.parked["uuid-third"] = _login(access="third", refresh_at=2_460_000_000_000)
+        real = self.store.read_parked
+
+        def switching(identifier):
+            if identifier == "uuid-third":
+                self.set_label("uuid-third")
+            return real(identifier)
+
+        self.store.read_parked = switching
+
+        with self.assertRaises(RuntimeError) as refused:
+            self.run_rotate()
+
+        self.assertNotIsInstance(refused.exception, claude.LabelMismatch)
+        self.assertIn("changed", str(refused.exception))
+        self.assertEqual(self.store.events, [])
+
+    def test_the_label_is_read_in_one_form_whatever_case_the_server_sent(self):
+        self.set_label("ABCDEF00-1111-4222-8333-444444444444")
+
+        self.assertEqual(claude.active_account(self.paths), "abcdef00-1111-4222-8333-444444444444")
+
+    def test_a_marker_written_with_the_raw_form_still_matches(self):
+        self.store.live = _login(access="work", refresh_at=self.WORK_EXPIRY)
+        self.store.parked["uuid-personal"] = _login(access="personal", refresh_at=self.PERSONAL_EXPIRY)
+        self.run_rotate_interrupted_after_the_credential_moved()
+        marker = os.path.join(self.accounts_dir, claude.SWAP_MARKER)
+        with open(marker) as handle:
+            recorded = json.load(handle)
+        recorded["active"] = recorded["active"].upper()
+        recorded["next"] = recorded["next"].upper()
+        with open(marker, "w") as handle:
+            json.dump(recorded, handle)
+
+        self.run_rotate()
+
+        self.assertIn("work", self.store.parked["uuid-work"])
+        with open(self.config_path) as handle:
+            self.assertEqual(json.load(handle)["oauthAccount"]["accountUuid"], "uuid-personal")
+
+    def test_an_unreadable_slot_for_the_account_an_interrupted_swap_installed_does_not_stop_the_resume(self):
+        self.write_account("uuid-third", {"name": "third", "oauthAccount": {"accountUuid": "uuid-third"}})
+        self.store.parked["uuid-third"] = _login(access="third")
+        self.kept_copy_swap("after_write_live")
+        real = self.store.read_parked
+
+        def failing(identifier):
+            if identifier == "uuid-personal":
+                raise RuntimeError("The keychain did not answer within 15s")
+            return real(identifier)
+
+        self.store.read_parked = failing
+
+        with self.assertRaises(RuntimeError) as finished:
+            claude.rotate(self.paths, self.store, "uuid-work", "uuid-third", None)
+
+        self.assertIn("Finished a swap to uuid-personal", str(finished.exception))
+
+    def labelled_slot_unreadable(self):
+        real = self.store.read_parked
+
+        def failing(identifier):
+            if identifier == "uuid-work":
+                raise RuntimeError("The keychain refused to read the credential")
+            return real(identifier)
+
+        self.store.read_parked = failing
+
+    def test_with_the_labelled_slot_unreadable_a_match_refuses_this_attempt_only(self):
+        """The live login might be the labelled account's own, and parking it
+        under another would be the very fault this check is for. A plain
+        refusal, like a busy lock: the next message tries again."""
+        self.store.live = _login(access="shared", refresh_at=self.PERSONAL_EXPIRY)
+        self.store.parked["uuid-work"] = _login(access="a", refresh_at=self.PERSONAL_EXPIRY)
+        self.store.parked["uuid-personal"] = _login(access="b", refresh_at=self.PERSONAL_EXPIRY)
+        self.labelled_slot_unreadable()
+
+        with self.assertRaises(RuntimeError) as refused:
+            self.run_rotate()
+
+        self.assertNotIsInstance(refused.exception, claude.LabelMismatch)
+        self.assertIn("Could not read work's saved login", str(refused.exception))
+        self.assertEqual(self.store.events, [])
+
+    def test_with_the_labelled_slot_unreadable_and_no_match_it_carries_on(self):
+        self.store.live = _login(access="live", refresh_at=2_450_000_000_000)
+        self.store.parked["uuid-personal"] = _login(access="personal", refresh_at=self.PERSONAL_EXPIRY)
+        self.labelled_slot_unreadable()
+
+        self.run_rotate()
+
+        self.assertEqual(self.store.events[0][:2], ("write_parked", "uuid-work"))
+
+    def test_two_others_matching_while_the_labelled_slot_reads_fine_is_still_a_tie(self):
+        self.write_account("uuid-third", {"name": "third", "oauthAccount": {"accountUuid": "uuid-third"}})
+        self.mislabelled(self.PERSONAL_EXPIRY + 2)
+        self.store.parked["uuid-third"] = _login(access="third", refresh_at=self.PERSONAL_EXPIRY - 2)
+
+        note = claude.rotate(self.paths, self.store, "uuid-work", "uuid-personal", None)
+
+        self.assertIn("Could not tell", note)
+
+    def test_no_more_than_two_keychain_calls_run_between_renewals_of_the_locks(self):
+        """A lock counts as abandoned after a minute and a call can take 15s,
+        so a stretch of four would let Claude take it back."""
+        self.store.live = SIGNED_OUT
+        self.store.parked["uuid-work"] = _login(access="work-good", refresh_at=self.WORK_EXPIRY)
+        self.store.parked["uuid-personal"] = _login(access="personal", refresh_at=self.PERSONAL_EXPIRY)
+        with open(os.path.join(self.accounts_dir, claude.SWAP_MARKER), "w") as handle:
+            json.dump({"active": "uuid-work", "next": "uuid-personal", "leaving": "stale"}, handle)
+        calls, longest = [0], [0]
+
+        for name in ("read_live", "read_parked", "write_parked", "write_live"):
+            real = getattr(self.store, name)
+
+            def counting(*args, _real=real, **kwargs):
+                calls[0] += 1
+                longest[0] = max(longest[0], calls[0])
+                return _real(*args, **kwargs)
+
+            setattr(self.store, name, counting)
+        real_lock = claude._proper_lock
+
+        @contextlib.contextmanager
+        def counted_lock(path, stale_ms, busy_message):
+            with real_lock(path, stale_ms, busy_message) as renew:
+                calls[0] = 0
+
+                def renewing():
+                    calls[0] = 0
+                    renew()
+                yield renewing
+
+        with mock.patch.object(claude, "_proper_lock", counted_lock):
+            self.run_rotate()
+
+        self.assertLessEqual(longest[0], 2)
+
+    def test_a_live_login_with_no_refresh_expiry_carries_on(self):
+        self.store.live = _login(access="live", refresh_expires_in_days=None)
+        self.store.parked["uuid-personal"] = _login(access="personal")
+
+        self.run_rotate()
+
+        self.assertEqual(self.store.events[0][:2], ("write_parked", "uuid-work"))
+
+    def test_the_labelled_accounts_own_refreshed_login_is_fine(self):
+        self.store.live = _login(access="refreshed", refresh_at=self.WORK_EXPIRY + 3)
+        self.store.parked["uuid-work"] = _login(access="work", refresh_at=self.WORK_EXPIRY)
+        self.store.parked["uuid-personal"] = _login(access="personal", refresh_at=self.PERSONAL_EXPIRY)
+
+        self.run_rotate()
+
+        self.assertEqual(self.store.events[0][:2], ("write_parked", "uuid-work"))
+
+    def test_a_live_login_that_two_other_accounts_match_is_not_guessed_at(self):
+        """Carries on as before, and says it could not tell."""
+        self.write_account("uuid-third", {"name": "third", "oauthAccount": {"accountUuid": "uuid-third"}})
+        self.mislabelled(self.PERSONAL_EXPIRY + 2)
+        self.store.parked["uuid-third"] = _login(access="third", refresh_at=self.PERSONAL_EXPIRY - 2)
+
+        note = claude.rotate(self.paths, self.store, "uuid-work", "uuid-personal", None)
+
+        self.assertEqual(self.store.events[0][:2], ("write_parked", "uuid-work"))
+        self.assertIn("personal", note)
+        self.assertIn("third", note)
+
+    def test_two_signed_out_logins_are_not_the_same_login(self):
+        self.store.live = SIGNED_OUT
+        self.store.parked["uuid-personal"] = _login(access="personal")
+        self.write_account("uuid-third", {"name": "third", "oauthAccount": {"accountUuid": "uuid-third"}})
+        self.store.parked["uuid-third"] = SIGNED_OUT
+
+        self.run_rotate()
+
+        self.assertEqual(self.store.events[0][:2], ("write_parked", "uuid-work"))
+
+    def test_a_refusal_never_carries_token_text(self):
+        self.mislabelled(self.PERSONAL_EXPIRY + 1, live_access="SECRET-ACCESS")
+
+        self.assertNotIn("SECRET", self.refused_for_a_mismatch())
+
+    def test_the_resume_of_an_interrupted_swap_is_not_taken_for_a_mismatch(self):
+        """Half way through, the live login legitimately belongs to the
+        account arriving."""
+        self.store.live = _login(access="work", refresh_at=self.WORK_EXPIRY)
+        self.store.parked["uuid-personal"] = _login(access="personal", refresh_at=self.PERSONAL_EXPIRY)
+        with mock.patch.object(claude, "_merge_oauth_account", side_effect=OSError("killed")):
+            with self.assertRaises(OSError):
+                self.run_rotate()
+        self.assertIn("personal", self.store.live)
+
+        self.run_rotate()
+
+        self.assertIn("work", self.store.parked["uuid-work"])
+        with open(self.config_path) as handle:
+            self.assertEqual(json.load(handle)["oauthAccount"]["accountUuid"], "uuid-personal")
+
+    def test_a_mismatch_with_no_marker_is_refused_before_the_marker_is_written(self):
+        self.mislabelled(self.PERSONAL_EXPIRY)
+
+        self.refused_for_a_mismatch()
+
+        self.assertFalse(os.path.exists(os.path.join(self.accounts_dir, claude.SWAP_MARKER)))
 
     def test_it_parks_the_live_blob_before_installing_the_next(self):
         self.run_rotate()
@@ -1453,6 +1833,7 @@ class RotateTest(unittest.TestCase):
         explain it."""
         for expires_at, expected in ((0, True), ((time.time() + 3600) * 1000, False)):
             with self.subTest(expires_at=expires_at):
+                self.set_label("uuid-work")
                 self.store.parked["uuid-personal"] = json.dumps(
                     {"claudeAiOauth": {"accessToken": "tok", "expiresAt": expires_at}}
                 )
@@ -2784,6 +3165,8 @@ class EnrolledPairFixture(unittest.TestCase):
         self.lock_free_while_tagging = []
 
     def record_rotation(self, *arguments):
+        if getattr(self, "raises", None):
+            raise self.raises
         if self.refusal:
             raise RuntimeError(self.refusal)
         self.rotations.append(arguments)
@@ -3573,6 +3956,92 @@ class StatuslineTest(EnrolledPairFixture):
 
         self.assertEqual(self.rotations, [])
 
+    def test_a_label_mismatch_tells_the_person_once(self):
+        """It stops every automatic swap until someone acts, so a log line
+        alone would be found out by hitting the limit."""
+        self.raises = claude.LabelMismatch("uuid-work", "work", "uuid-personal", "personal", "mismatch text")
+
+        for _ in range(3):
+            self.run_statusline(self.payload(used=90))
+
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("mismatch text", self.notices[0][1])
+        with open(os.path.join(self.state_dir, "grazr.log")) as handle:
+            self.assertEqual(handle.read().count("Not rotating"), 1)
+
+    def test_the_mismatch_notice_returns_once_the_state_has_ended(self):
+        """After a decision that finds no mismatch, the same pair mismatching
+        again is news."""
+        self.raises = claude.LabelMismatch("uuid-work", "work", "uuid-personal", "personal", "mismatch text")
+        self.run_statusline(self.payload(used=90))
+        self.raises = None
+        self.run_statusline(self.payload(used=91))
+        self.raises = claude.LabelMismatch("uuid-work", "work", "uuid-personal", "personal", "mismatch text")
+        self.run_statusline(self.payload(used=92))
+
+        titles = [title for title, _ in self.notices]
+        self.assertEqual(titles.count("grazr: login does not match its label"), 2)
+
+    def test_enrolling_an_unrelated_account_leaves_the_notice_alone(self):
+        self.raises = claude.LabelMismatch("uuid-work", "work", "uuid-personal", "personal", "mismatch text")
+        self.run_statusline(self.payload(used=90))
+        runtime = self.runtime()
+
+        with mock.patch.object(claude, "enrol", lambda *args: "uuid-other"):
+            grazr._enrol_between_rotations(runtime, "other", None)
+        self.run_statusline(self.payload(used=91))
+
+        self.assertEqual(len(self.notices), 1)
+
+    def test_a_returning_mismatch_is_logged_even_after_its_old_line(self):
+        self.raises = claude.LabelMismatch("uuid-work", "work", "uuid-personal", "personal", "mismatch text")
+        self.run_statusline(self.payload(used=90))
+        with mock.patch.object(claude, "enrol", lambda *args: "uuid-work"):
+            grazr._enrol_between_rotations(self.runtime(), "work", None)
+        self.run_statusline(self.payload(used=91))
+
+        with open(os.path.join(self.state_dir, "grazr.log")) as handle:
+            self.assertEqual(handle.read().count("mismatch text"), 2)
+
+    def test_enrolling_ends_the_mismatch_notice(self):
+        self.raises = claude.LabelMismatch("uuid-work", "work", "uuid-personal", "personal", "mismatch text")
+        self.run_statusline(self.payload(used=90))
+        runtime = self.runtime()
+
+        with mock.patch.object(claude, "enrol", lambda *args: "uuid-work"):
+            grazr._enrol_between_rotations(runtime, "work", None)
+        self.run_statusline(self.payload(used=91))
+
+        self.assertEqual(len(self.notices), 2)
+
+    def test_the_mismatch_is_logged_once_whatever_lines_come_between(self):
+        self.raises = claude.LabelMismatch("uuid-work", "work", "uuid-personal", "personal", "mismatch text")
+        self.run_statusline(self.payload(used=90))
+        grazr._log(self.state_dir, NOW, "Something else happened")
+        self.run_statusline(self.payload(used=91))
+
+        with open(os.path.join(self.state_dir, "grazr.log")) as handle:
+            self.assertEqual(handle.read().count("mismatch text"), 1)
+
+    def test_a_manual_swap_during_a_mismatch_shows_it_every_time_but_toasts_and_logs_once(self):
+        self.raises = claude.LabelMismatch("uuid-work", "work", "uuid-personal", "personal", "mismatch text")
+
+        outcomes = [self.invoke(grazr.swap) for _ in range(2)]
+
+        self.assertEqual([code for code, _ in outcomes], [1, 1])
+        for _, printed in outcomes:
+            self.assertIn("mismatch text", printed)
+        self.assertEqual(len(self.notices), 1)
+        with open(os.path.join(self.state_dir, "grazr.log")) as handle:
+            self.assertEqual(handle.read().count("mismatch text"), 1)
+
+    def test_a_busy_lock_does_not_notify(self):
+        self.refusal = "Claude is writing its config, so grazr is not swapping now"
+
+        self.run_statusline(self.payload(used=90))
+
+        self.assertEqual(self.notices, [])
+
     def test_the_decision_goes_to_the_log_since_stdout_is_the_bar(self):
         self.run_statusline(self.payload(used=90))
 
@@ -4244,10 +4713,11 @@ class FitnessTest(unittest.TestCase):
                 self.assertNotIn(forbidden, self.source)
 
     def test_a_swap_fits_inside_the_locks_it_holds(self):
-        """A swap makes three keychain calls while holding both locks. If all
-        three ran to their timeout and outlasted a stale age, Claude would take
-        the lock back mid-swap, and two modules have to agree on that."""
-        worst_case_ms = 3 * stores.SECURITY_TIMEOUT_SECONDS * 1000
+        """No more than two keychain calls run between renewals of the locks
+        (see the counting test in RotateTest). If both ran to their timeout and
+        outlasted a stale age, Claude would take the lock back mid-swap, and two
+        modules have to agree on that."""
+        worst_case_ms = 2 * stores.SECURITY_TIMEOUT_SECONDS * 1000
 
         self.assertLess(worst_case_ms, claude.OAUTH_LOCK_STALE_MS)
         self.assertLess(worst_case_ms, claude.CONFIG_LOCK_STALE_MS)
@@ -4557,6 +5027,16 @@ class SkipDeadLoginTest(EnrolledPairFixture):
         code, _ = self.invoke(lambda runtime: grazr.swap(runtime, "personal"))
 
         self.assertEqual((code, len(self.rotations)), (0, 1))
+
+    def test_an_interrupted_swap_to_an_account_with_no_saved_login_does_not_hide_the_next_one(self):
+        self.add_third()
+        self.parked["uuid-third"] = _login()
+        del self.parked["uuid-personal"]
+        self.pending_swap_to("uuid-personal")
+
+        self.run_statusline(self.spent_window())
+
+        self.assertEqual(self.rotations[0][2:4], ("uuid-work", "uuid-third"))
 
     def test_the_wait_quoted_is_not_a_signed_out_accounts_reset(self):
         """Its window reopening would not bring its login back."""

@@ -153,11 +153,14 @@ def _from_unix(seconds):
 
 
 def active_account(paths):
+    """The account id the label names, in the one form slots and markers use:
+    some providers return it in capitals."""
     try:
         with open(paths.config_path) as handle:
-            return (json.load(handle).get("oauthAccount") or {}).get("accountUuid") or None
+            label = (json.load(handle).get("oauthAccount") or {}).get("accountUuid") or None
     except (OSError, ValueError, AttributeError):
         return None
+    return label.lower() if isinstance(label, str) else label
 
 
 def enrol(paths, store, name, source_config_dir=None):
@@ -213,11 +216,22 @@ def discard_isolated_login(store, config_dir):
     return removed
 
 
+class LabelMismatch(RuntimeError):
+    """The live login is positively another enrolled account's, not the one the
+    label names. Carries both ids and names so a caller can tell the person."""
+
+    def __init__(self, labelled, labelled_name, matched, matched_name, message):
+        super().__init__(message)
+        self.labelled, self.labelled_name = labelled, labelled_name
+        self.matched, self.matched_name = matched, matched_name
+
+
 def rotate(paths, store, active_id, next_id, snapshot):
     """Park the live credential under the account leaving, install the one
     arriving, and move the identity with it. Every refusal happens before the
     first write, and a failure part-way is resumed by the next attempt rather
     than parked over."""
+    active_id = active_id.lower() if isinstance(active_id, str) else active_id
     override = settings_auth_override(paths.config_dir)
     if override:
         raise RuntimeError(
@@ -230,6 +244,10 @@ def rotate(paths, store, active_id, next_id, snapshot):
     if arriving is None:
         raise RuntimeError("No parked credential for %s. Enrol it again" % next_id)
     identity = accounts.read(paths, next_id)["oauthAccount"]
+    # Read before the locks: each read can run to its timeout, and a lock
+    # counts as abandoned after a minute. Only grazr writes these copies, and
+    # every caller holds its rotation lock, so they do not change meanwhile.
+    saved, unreadable = _saved_logins(paths, store, next_id, arriving)
 
     # Both locks before the first write. The identity write comes last, but its
     # lock can be busy too, and refusing after the credential moved is the whole
@@ -242,12 +260,19 @@ def rotate(paths, store, active_id, next_id, snapshot):
             renew_config()
             renew_oauth()
 
+        # The account can change while grazr was preparing, for one `claude auth
+        # login` is enough. Decided afresh on the next message.
+        if active_account(paths) != active_id:
+            raise RuntimeError(
+                "The signed-in account changed while grazr was preparing the swap, so it is not swapping"
+            )
         leaving = store.read_live()
         if leaving is None:
             raise RuntimeError("There is no live credential to park, so grazr is not swapping")
         renew()
         pending = _pending_swap(paths, store, active_id, leaving)
-        kept = None
+        renew()
+        kept = unsure = None
         if pending is None:
             # The automatic routes skip such an account before they get here.
             # This is for a swap named by hand, and for any route that forgot.
@@ -258,10 +283,13 @@ def rotate(paths, store, active_id, next_id, snapshot):
                 raise RuntimeError(
                     "The stored login for %s is no use: %s. Log it in again with enrol" % (next_id, dead)
                 )
+            # A resumed swap legitimately holds the arriving login, so only a
+            # fresh one is checked, and before anything is written.
+            unsure = _check_label(paths, active_id, leaving, saved, unreadable)
             parking = _parkable(leaving)
             # The marker goes first, so a retry can tell how far this got.
             keeping = _would_lose_a_working_login(store, active_id, parking)
-            _write_swap_marker(paths, active_id, next_id, parking, keeping)
+            _write_swap_marker(paths, active_id, next_id, parking, keeping, arriving)
             if keeping:
                 kept = ". The live login was signed out, so the saved copy of the account it left was kept"
             else:
@@ -281,7 +309,7 @@ def rotate(paths, store, active_id, next_id, snapshot):
         _clear_swap_marker(paths)
 
     accounts.record_snapshot(paths, active_id, snapshot)
-    return (kept or "") + (_arrival_note(arriving) or "") or None
+    return (kept or "") + (unsure or "") + (_arrival_note(arriving) or "") or None
 
 
 def unusable_login(blob):
@@ -334,6 +362,74 @@ def _same_refresh(one, other):
     return abs(first - second) <= REFRESH_EXPIRY_TOLERANCE_MS
 
 
+def _saved_logins(paths, store, next_id, arriving):
+    """(account, saved login) for each enrolled account that has one, and the
+    ids of those whose slot could not be read. Such a slot is left out of the
+    comparison: it is no evidence either way."""
+    found, unreadable = [], set()
+    for entry in accounts.load(paths, []):
+        if entry.id == next_id:
+            blob = arriving
+        else:
+            try:
+                blob = store.read_parked(entry.id)
+            except (RuntimeError, OSError):
+                unreadable.add(entry.id)
+                continue
+        if blob is not None:
+            found.append((entry, blob))
+    return found, unreadable
+
+
+def _check_label(paths, active_id, live, saved, unreadable=frozenset()):
+    """Refuse when the live login is positively another enrolled account's and
+    not the labelled one's: parking it would put one account's login in
+    another's slot. Returns a note when two accounts match equally and nothing
+    can be told, and None otherwise. A login with nothing to match on, such as
+    a signed-out one, is no evidence either way."""
+    if unusable_login(live) is not None:
+        return None
+    matched = [entry for entry, blob in saved if _belongs_to(live, blob)]
+    if any(entry.id == active_id for entry in matched):
+        return None
+    if matched and active_id in unreadable:
+        # The live login might be the labelled account's own, and parking it
+        # under another's name is the fault this guards against. Refused this
+        # time only, like a busy lock.
+        raise RuntimeError(
+            "Could not read %s's saved login to check the live one, so grazr is not swapping now"
+            % _name_of_account(paths, active_id)
+        )
+    if len(matched) == 1:
+        labelled = _name_of_account(paths, active_id)
+        raise LabelMismatch(
+            active_id, labelled, matched[0].id, matched[0].name,
+            "The live login matches %s, but %s names %s, so grazr is not swapping: "
+            "parking it would put one account's login in another's slot. Log in "
+            "as the account you mean with `claude auth login`, then enrol it again"
+            % (matched[0].name, paths.config_path, labelled),
+        )
+    if matched:
+        return ". Could not tell which account the live login is: it matches %s" % ", ".join(
+            entry.name for entry in matched
+        )
+    return None
+
+
+def _name_of_account(paths, identifier):
+    try:
+        return accounts.read(paths, identifier).get("name", identifier)
+    except (OSError, ValueError, AttributeError):
+        return identifier
+
+
+def _belongs_to(live, saved):
+    """Whether `saved` is a copy of the same login as `live`, refreshed or not."""
+    if _same_login(live, saved):
+        return True
+    return _same_refresh(live, saved) is True
+
+
 def _refresh_expiry(blob):
     try:
         return _epoch_milliseconds(json.loads(blob)["claudeAiOauth"].get("refreshTokenExpiresAt"))
@@ -373,12 +469,17 @@ def _arrival_note(blob):
     if expires_at is not None and expires_at <= time.time() * 1000:
         notes.append("Its token had expired while parked, so Claude has to refresh it")
     if refresh_expires_at is not None:
-        notes.append(
-            "The refresh behind it runs to %s"
-            % datetime.fromtimestamp(refresh_expires_at / 1000, timezone.utc)
-            .astimezone()
-            .strftime("%Y-%m-%d %H:%M")
-        )
+        try:
+            runs_to = (
+                datetime.fromtimestamp(refresh_expires_at / 1000, timezone.utc)
+                .astimezone()
+                .strftime("%Y-%m-%d %H:%M")
+            )
+        except (OverflowError, OSError, ValueError):
+            # The swap has landed; a time no date holds is not worth failing over.
+            runs_to = None
+        if runs_to:
+            notes.append("The refresh behind it runs to %s" % runs_to)
     return ". " + ". ".join(notes) if notes else None
 
 
@@ -544,7 +645,19 @@ def _pending_swap(paths, store, active_id, live):
     if _digest(_parkable(live)) == pending["leaving"]:
         _clear_swap_marker(paths)
         return None
-    arrived = store.read_parked(pending["next"])
+    # The expiry noted when the swap began outlasts a saved copy that was
+    # enrolled again or removed since, and needs no keychain read.
+    noted = pending.get("arrives")
+    live_expiry = _refresh_expiry(live)
+    if isinstance(noted, (int, float)) and live_expiry is not None:
+        if abs(live_expiry - noted) <= REFRESH_EXPIRY_TOLERANCE_MS:
+            return pending
+    try:
+        arrived = store.read_parked(pending["next"])
+    except (RuntimeError, OSError):
+        # No evidence either way, and a slot that will not read must not stop
+        # the other checks.
+        arrived = None
     if arrived is not None and _same_login(live, arrived):
         return pending
     if pending.get("kept"):
@@ -552,6 +665,8 @@ def _pending_swap(paths, store, active_id, live):
         # moved. The refresh expiry tells a refreshed arrival from a new
         # sign-in to the outgoing account.
         same = _same_refresh(live, arrived) if arrived is not None else None
+        if isinstance(noted, (int, float)) and live_expiry is not None:
+            same = False
         if same is True:
             return pending
         if same is False:
@@ -574,11 +689,16 @@ def _pending_swap(paths, store, active_id, live):
     )
 
 
-def _write_swap_marker(paths, active_id, next_id, leaving, kept=False):
-    """`kept` says the saved copy of the outgoing account was left alone."""
+def _write_swap_marker(paths, active_id, next_id, leaving, kept=False, arriving=None):
+    """`kept` says the saved copy of the outgoing account was left alone.
+    `arrives` is the refresh expiry of the login being installed, so a retry
+    can recognise it even if the saved copy has been replaced or removed since."""
     marker = {"active": active_id, "next": next_id, "leaving": _digest(leaving)}
     if kept:
         marker["kept"] = True
+    arrives = _refresh_expiry(arriving) if arriving is not None else None
+    if arrives is not None:
+        marker["arrives"] = arrives
     atomic.write(os.path.join(paths.accounts_dir, SWAP_MARKER), json.dumps(marker))
 
 
@@ -586,7 +706,13 @@ def _read_swap_marker(paths):
     try:
         with open(os.path.join(paths.accounts_dir, SWAP_MARKER)) as handle:
             marker = json.load(handle)
-        return marker if {"active", "next", "leaving"} <= set(marker) else None
+        if not {"active", "next", "leaving"} <= set(marker):
+            return None
+        # A marker written before ids were normalised may hold the raw form.
+        for key in ("active", "next"):
+            if isinstance(marker[key], str):
+                marker[key] = marker[key].lower()
+        return marker
     except (OSError, ValueError, TypeError):
         return None
 
