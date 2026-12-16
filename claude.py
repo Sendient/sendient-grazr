@@ -213,6 +213,16 @@ def discard_isolated_login(store, config_dir):
     return removed
 
 
+class LabelMismatch(RuntimeError):
+    """The live login is positively another enrolled account's, not the one the
+    label names. Carries both ids and names so a caller can tell the person."""
+
+    def __init__(self, labelled, labelled_name, matched, matched_name, message):
+        super().__init__(message)
+        self.labelled, self.labelled_name = labelled, labelled_name
+        self.matched, self.matched_name = matched, matched_name
+
+
 def rotate(paths, store, active_id, next_id, snapshot):
     """Park the live credential under the account leaving, install the one
     arriving, and move the identity with it. Every refusal happens before the
@@ -230,6 +240,10 @@ def rotate(paths, store, active_id, next_id, snapshot):
     if arriving is None:
         raise RuntimeError("No parked credential for %s. Enrol it again" % next_id)
     identity = accounts.read(paths, next_id)["oauthAccount"]
+    # Read before the locks: each read can run to its timeout, and a lock
+    # counts as abandoned after a minute. Only grazr writes these copies, and
+    # every caller holds its rotation lock, so they do not change meanwhile.
+    saved = _saved_logins(paths, store, next_id, arriving)
 
     # Both locks before the first write. The identity write comes last, but its
     # lock can be busy too, and refusing after the credential moved is the whole
@@ -260,7 +274,7 @@ def rotate(paths, store, active_id, next_id, snapshot):
                 )
             # A resumed swap legitimately holds the arriving login, so only a
             # fresh one is checked, and before anything is written.
-            unsure = _check_label(paths, store, active_id, leaving)
+            unsure = _check_label(paths, active_id, leaving, saved)
             parking = _parkable(leaving)
             # The marker goes first, so a retry can tell how far this got.
             keeping = _would_lose_a_working_login(store, active_id, parking)
@@ -337,7 +351,24 @@ def _same_refresh(one, other):
     return abs(first - second) <= REFRESH_EXPIRY_TOLERANCE_MS
 
 
-def _check_label(paths, store, active_id, live):
+def _saved_logins(paths, store, next_id, arriving):
+    """(account, saved login) for each enrolled account that has one. A slot
+    that cannot be read is left out: it is no evidence either way."""
+    found = []
+    for entry in accounts.load(paths, []):
+        if entry.id == next_id:
+            blob = arriving
+        else:
+            try:
+                blob = store.read_parked(entry.id)
+            except (RuntimeError, OSError):
+                continue
+        if blob is not None:
+            found.append((entry, blob))
+    return found
+
+
+def _check_label(paths, active_id, live, saved):
     """Refuse when the live login is positively another enrolled account's and
     not the labelled one's: parking it would put one account's login in
     another's slot. Returns a note when two accounts match equally and nothing
@@ -345,19 +376,17 @@ def _check_label(paths, store, active_id, live):
     a signed-out one, is no evidence either way."""
     if unusable_login(live) is not None:
         return None
-    matched = []
-    for entry in accounts.load(paths, []):
-        saved = store.read_parked(entry.id)
-        if saved is not None and _belongs_to(live, saved):
-            matched.append(entry)
+    matched = [entry for entry, blob in saved if _belongs_to(live, blob)]
     if any(entry.id == active_id for entry in matched):
         return None
     if len(matched) == 1:
-        raise RuntimeError(
+        labelled = _name_of_account(paths, active_id)
+        raise LabelMismatch(
+            active_id, labelled, matched[0].id, matched[0].name,
             "The live login matches %s, but %s names %s, so grazr is not swapping: "
             "parking it would put one account's login in another's slot. Log in "
             "as the account you mean with `claude auth login`, then enrol it again"
-            % (matched[0].name, paths.config_path, _name_of_account(paths, active_id))
+            % (matched[0].name, paths.config_path, labelled),
         )
     if matched:
         return ". Could not tell which account the live login is: it matches %s" % ", ".join(

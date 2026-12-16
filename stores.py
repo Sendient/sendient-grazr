@@ -23,8 +23,10 @@ SERVICE = "Claude Code-credentials"
 # a grant against a rebuilt binary of our own would die at the next build.
 SECURITY_BIN = "/usr/bin/security"
 
-# A swap makes three keychain calls. All three at full timeout must still fit
-# inside the lock stale ages claude.py mirrors.
+# A swap makes three keychain calls while it holds the locks (read the live
+# login, park it, install the other). All three at full timeout must still fit
+# inside the lock stale ages claude.py mirrors. Every other read, such as the
+# saved logins a swap compares against, happens before the locks are taken.
 SECURITY_TIMEOUT_SECONDS = 15
 
 # errSecItemNotFound. Any other non-zero exit means the keychain itself was

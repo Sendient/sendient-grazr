@@ -752,6 +752,15 @@ def decide(runtime=None):
                     if override:
                         decision = ("override", override)
                 line = act_on(decision, runtime, active, limits, usable, now)
+        except claude.LabelMismatch as refusal:
+            # Every automatic swap stops until someone acts, so a log line alone
+            # would be found out by hitting the limit.
+            line = "Not rotating: %s" % refusal
+            decision = "stay"
+            _announce_once(
+                state_dir, "mismatch:%s:%s" % (refusal.labelled, refusal.matched),
+                "grazr: login does not match its label", str(refusal),
+            )
         except RuntimeError as refusal:
             # A busy Claude lock. The next message brings the next try.
             line = "Not rotating: %s" % refusal

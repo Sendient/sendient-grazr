@@ -1511,6 +1511,64 @@ class RotateTest(unittest.TestCase):
 
         self.assertEqual(self.store.events[0][:2], ("write_parked", "uuid-work"))
 
+    def test_the_other_saved_logins_are_read_before_the_locks_are_taken(self):
+        """Each keychain read can run to its timeout, and the locks count as
+        abandoned after a minute."""
+        self.write_account("uuid-third", {"name": "third", "oauthAccount": {"accountUuid": "uuid-third"}})
+        self.mislabelled(2_450_000_000_000)
+        self.store.parked["uuid-third"] = _login(access="third", refresh_at=2_460_000_000_000)
+        held = []
+        real = self.store.read_parked
+
+        def spying(identifier):
+            held.append((identifier, os.path.exists(self.config_path + ".lock")))
+            return real(identifier)
+
+        self.store.read_parked = spying
+
+        self.run_rotate()
+
+        self.assertIn(("uuid-third", False), held)
+        self.assertNotIn(("uuid-third", True), held)
+
+    def test_one_unreadable_saved_login_is_no_evidence_either_way(self):
+        self.write_account("uuid-third", {"name": "third", "oauthAccount": {"accountUuid": "uuid-third"}})
+        self.mislabelled(2_450_000_000_000)
+        real = self.store.read_parked
+
+        def failing(identifier):
+            if identifier == "uuid-third":
+                raise RuntimeError("The keychain did not answer within 15s")
+            return real(identifier)
+
+        self.store.read_parked = failing
+
+        self.run_rotate()
+
+        self.assertEqual(self.store.events[0][:2], ("write_parked", "uuid-work"))
+
+    def test_an_unreadable_slot_does_not_hide_a_mismatch_with_a_readable_one(self):
+        self.write_account("uuid-third", {"name": "third", "oauthAccount": {"accountUuid": "uuid-third"}})
+        self.mislabelled(self.PERSONAL_EXPIRY + 1)
+        real = self.store.read_parked
+
+        def failing(identifier):
+            if identifier == "uuid-third":
+                raise RuntimeError("The keychain refused to read the credential")
+            return real(identifier)
+
+        self.store.read_parked = failing
+
+        self.assertIn("personal", self.refused_for_a_mismatch())
+
+    def test_a_mismatch_says_which_accounts_so_a_caller_can_tell_the_person(self):
+        self.mislabelled(self.PERSONAL_EXPIRY)
+
+        with self.assertRaises(claude.LabelMismatch) as refused:
+            self.run_rotate()
+
+        self.assertEqual((refused.exception.labelled, refused.exception.matched), ("uuid-work", "uuid-personal"))
+
     def test_a_live_login_with_no_refresh_expiry_carries_on(self):
         self.store.live = _login(access="live", refresh_expires_in_days=None)
         self.store.parked["uuid-personal"] = _login(access="personal")
@@ -2956,6 +3014,8 @@ class EnrolledPairFixture(unittest.TestCase):
         self.lock_free_while_tagging = []
 
     def record_rotation(self, *arguments):
+        if getattr(self, "raises", None):
+            raise self.raises
         if self.refusal:
             raise RuntimeError(self.refusal)
         self.rotations.append(arguments)
@@ -3744,6 +3804,26 @@ class StatuslineTest(EnrolledPairFixture):
         self.run_statusline(self.payload(used=90))
 
         self.assertEqual(self.rotations, [])
+
+    def test_a_label_mismatch_tells_the_person_once(self):
+        """It stops every automatic swap until someone acts, so a log line
+        alone would be found out by hitting the limit."""
+        self.raises = claude.LabelMismatch("uuid-work", "work", "uuid-personal", "personal", "mismatch text")
+
+        for _ in range(3):
+            self.run_statusline(self.payload(used=90))
+
+        self.assertEqual(len(self.notices), 1)
+        self.assertIn("mismatch text", self.notices[0][1])
+        with open(os.path.join(self.state_dir, "grazr.log")) as handle:
+            self.assertEqual(handle.read().count("Not rotating"), 1)
+
+    def test_a_busy_lock_does_not_notify(self):
+        self.refusal = "Claude is writing its config, so grazr is not swapping now"
+
+        self.run_statusline(self.payload(used=90))
+
+        self.assertEqual(self.notices, [])
 
     def test_the_decision_goes_to_the_log_since_stdout_is_the_bar(self):
         self.run_statusline(self.payload(used=90))
