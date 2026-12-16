@@ -79,12 +79,12 @@ This is Sendient's fork of [wazum/herdr-grazr](https://github.com/wazum/herdr-gr
 kept because we need fixes sooner than upstream can take them. It is upstream
 0.6.0 plus:
 
-- a swap never moves onto, or saves over, a login that is already no use
-  (upstream issue 16);
+- it skips an account whose saved login is missing or visibly dead, and does
+  not save a signed-out login over one that still works (upstream issue 16);
 - a swap refuses when the live login belongs to another enrolled account and
   not the one `~/.claude.json` names (upstream issue 17).
 
-See the changelog for the details. Releases are numbered `0.6.1-sendient.N`, so
+See the changelog for the details. Our versions carry a `-sendient.N` suffix, so
 they never collide with upstream's own. The plugin id is still `wazum.grazr`,
 so an existing config and state are found by it. That also means only one of
 this fork and upstream can be installed at a time. To install the fork:

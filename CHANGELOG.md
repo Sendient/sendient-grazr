@@ -11,31 +11,22 @@ carries a suffix so it cannot collide with a later upstream 0.6.1.
 
 ### Fixed
 
-- grazr no longer swaps to an account whose saved login is already no use: no
-  Claude login, no access or refresh token, a refresh token whose own expiry
-  has passed, or no saved login at all. It skips that account, says why once
-  in the log, and picks the next one, on every route that picks an account.
-  `swap <name>` refuses it. If every candidate is skipped it stays where it
-  is and says so, with a notice when the account in use is low. A login saved
-  by an older Claude with no refresh expiry is not skipped, and a login revoked
-  on the server still looks valid on disk and is not caught. Upstream issue 16.
-- A live login that is signed out is no longer saved over the saved copy of
-  that account while that copy still works.
-- An interrupted swap is finished or cleared correctly whichever step it stopped
-  at, including after a token refresh, after the person signs in again, and
-  when the saved login of the account it was moving to has since been replaced
-  or removed. Finishing one is never blocked by a dead login.
-- A swap refuses when the live login is a copy of another enrolled account's
-  and not of the one `~/.claude.json` names, instead of saving it in the wrong
-  slot. Copies of one login are told by their refresh expiry, within a second.
-  With no match, no expiry or a tie it swaps as before. The refusal names both
-  accounts and is shown once, as a notice and in the log, for as long as it
-  lasts. Upstream issue 17.
-- A swap is refused before any write when the signed-in account changes while
-  grazr prepares it, or when the saved login that would settle a match cannot be
-  read. The account id from the label is compared in one lowercase form. The
-  saved logins are read before Claude's locks are taken, and the locks are
-  renewed so no more than two keychain calls run between renewals.
+- grazr no longer swaps to an account whose saved login is missing or visibly
+  dead: no Claude login, no access or refresh token, or a refresh expiry that
+  has passed. It skips that account, says why, and tries the next one.
+  `swap <name>` refuses it. A login revoked on the server still looks valid on
+  disk and is not caught. Upstream issue 16.
+- A signed-out live login is no longer saved over a saved copy that still
+  works.
+- A swap that was interrupted is recognised in more cases, such as after a
+  token refresh or a new sign-in. When the live login cannot be matched to
+  either account, grazr leaves it alone and says so.
+- A swap refuses when the live login is a copy of a different enrolled
+  account's than the one `~/.claude.json` names. It matches an exact copy, or a
+  refresh expiry within one second. With no match, or a tie, it swaps as
+  before. Upstream issue 17.
+- A swap refuses, before it writes anything, when the signed-in account changes
+  while grazr prepares it.
 
 ## 0.6.0 - 2026-11-04
 
