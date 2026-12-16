@@ -356,13 +356,18 @@ def _announce_mismatch(state_dir, mismatch):
     )
 
 
-def _clear_mismatch_notices(state_dir):
-    """The state is over, so the same pair mismatching again is news."""
+def _clear_mismatch_notices(state_dir, involving=None):
+    """The state is over, so the same pair mismatching again is news. With
+    `involving`, only the notices that name that account."""
     with _file_lock(os.path.join(state_dir, "notices.lock"), wait=True) as held:
         if not held:
             return
         notices = _read_notices(state_dir)
-        kept = {key: seen for key, seen in notices.items() if not key.startswith(MISMATCH_KEY)}
+        kept = {
+            key: seen for key, seen in notices.items()
+            if not key.startswith(MISMATCH_KEY)
+            or (involving is not None and involving not in key[len(MISMATCH_KEY):].split(":"))
+        }
         if kept != notices:
             _write_notices(state_dir, kept)
 
@@ -743,7 +748,7 @@ def decide(runtime=None):
             return 0
         enrolled = accounts.load(paths, config.accounts)
         per_account = _per_account(config, enrolled)
-        skips = []
+        skips, forced = [], False
         try:
             decision, skipped = _without_unusable(
                 store, enrolled,
@@ -781,7 +786,11 @@ def decide(runtime=None):
             # would be found out by hitting the limit. Told and logged once for
             # as long as it lasts, whatever lines come between.
             decision = "stay"
-            line = "Not rotating: %s" % refusal if _announce_mismatch(state_dir, refusal) else None
+            if _announce_mismatch(state_dir, refusal):
+                # New, so its line is written even if the old one is still last.
+                line, forced = "Not rotating: %s" % refusal, True
+            else:
+                line = None
         except RuntimeError as refusal:
             # A busy Claude lock. The next message brings the next try.
             line = "Not rotating: %s" % refusal
@@ -801,7 +810,7 @@ def decide(runtime=None):
         line = ". ".join(skips + ([line] if line else []))
     # A swap is an event and goes in every time. Everything else stands until
     # something changes, and would repeat on every message of every pane.
-    if line and (moved or not _logged_last(state_dir, line)):
+    if line and (moved or forced or not _logged_last(state_dir, line)):
         _log(state_dir, now, line)
     return 0
 
@@ -1283,7 +1292,7 @@ def _enrol_between_rotations(runtime, name, source):
                 raise RuntimeError("Busy rotating, try again in a moment")
             identifier = claude.enrol(runtime.paths, runtime.store, name, source)
     # Enrolling is how a mismatch is put right.
-    _clear_mismatch_notices(runtime.state_dir)
+    _clear_mismatch_notices(runtime.state_dir, involving=identifier)
     return identifier
 
 

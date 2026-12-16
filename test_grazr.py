@@ -1639,12 +1639,7 @@ class RotateTest(unittest.TestCase):
 
         self.assertIn("Finished a swap to uuid-personal", str(finished.exception))
 
-    def test_a_tie_with_the_labelled_slot_unreadable_is_not_a_unique_match(self):
-        """The same login saved under work and personal, work labelled. Without
-        work's slot there is no telling it is not work's."""
-        self.store.live = _login(access="shared", refresh_at=self.PERSONAL_EXPIRY)
-        self.store.parked["uuid-work"] = _login(access="a", refresh_at=self.PERSONAL_EXPIRY)
-        self.store.parked["uuid-personal"] = _login(access="b", refresh_at=self.PERSONAL_EXPIRY)
+    def labelled_slot_unreadable(self):
         real = self.store.read_parked
 
         def failing(identifier):
@@ -1653,6 +1648,36 @@ class RotateTest(unittest.TestCase):
             return real(identifier)
 
         self.store.read_parked = failing
+
+    def test_with_the_labelled_slot_unreadable_a_match_refuses_this_attempt_only(self):
+        """The live login might be the labelled account's own, and parking it
+        under another would be the very fault this check is for. A plain
+        refusal, like a busy lock: the next message tries again."""
+        self.store.live = _login(access="shared", refresh_at=self.PERSONAL_EXPIRY)
+        self.store.parked["uuid-work"] = _login(access="a", refresh_at=self.PERSONAL_EXPIRY)
+        self.store.parked["uuid-personal"] = _login(access="b", refresh_at=self.PERSONAL_EXPIRY)
+        self.labelled_slot_unreadable()
+
+        with self.assertRaises(RuntimeError) as refused:
+            self.run_rotate()
+
+        self.assertNotIsInstance(refused.exception, claude.LabelMismatch)
+        self.assertIn("Could not read work's saved login", str(refused.exception))
+        self.assertEqual(self.store.events, [])
+
+    def test_with_the_labelled_slot_unreadable_and_no_match_it_carries_on(self):
+        self.store.live = _login(access="live", refresh_at=2_450_000_000_000)
+        self.store.parked["uuid-personal"] = _login(access="personal", refresh_at=self.PERSONAL_EXPIRY)
+        self.labelled_slot_unreadable()
+
+        self.run_rotate()
+
+        self.assertEqual(self.store.events[0][:2], ("write_parked", "uuid-work"))
+
+    def test_two_others_matching_while_the_labelled_slot_reads_fine_is_still_a_tie(self):
+        self.write_account("uuid-third", {"name": "third", "oauthAccount": {"accountUuid": "uuid-third"}})
+        self.mislabelled(self.PERSONAL_EXPIRY + 2)
+        self.store.parked["uuid-third"] = _login(access="third", refresh_at=self.PERSONAL_EXPIRY - 2)
 
         note = claude.rotate(self.paths, self.store, "uuid-work", "uuid-personal", None)
 
@@ -3956,6 +3981,27 @@ class StatuslineTest(EnrolledPairFixture):
 
         titles = [title for title, _ in self.notices]
         self.assertEqual(titles.count("grazr: login does not match its label"), 2)
+
+    def test_enrolling_an_unrelated_account_leaves_the_notice_alone(self):
+        self.raises = claude.LabelMismatch("uuid-work", "work", "uuid-personal", "personal", "mismatch text")
+        self.run_statusline(self.payload(used=90))
+        runtime = self.runtime()
+
+        with mock.patch.object(claude, "enrol", lambda *args: "uuid-other"):
+            grazr._enrol_between_rotations(runtime, "other", None)
+        self.run_statusline(self.payload(used=91))
+
+        self.assertEqual(len(self.notices), 1)
+
+    def test_a_returning_mismatch_is_logged_even_after_its_old_line(self):
+        self.raises = claude.LabelMismatch("uuid-work", "work", "uuid-personal", "personal", "mismatch text")
+        self.run_statusline(self.payload(used=90))
+        with mock.patch.object(claude, "enrol", lambda *args: "uuid-work"):
+            grazr._enrol_between_rotations(self.runtime(), "work", None)
+        self.run_statusline(self.payload(used=91))
+
+        with open(os.path.join(self.state_dir, "grazr.log")) as handle:
+            self.assertEqual(handle.read().count("mismatch text"), 2)
 
     def test_enrolling_ends_the_mismatch_notice(self):
         self.raises = claude.LabelMismatch("uuid-work", "work", "uuid-personal", "personal", "mismatch text")

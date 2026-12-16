@@ -392,7 +392,15 @@ def _check_label(paths, active_id, live, saved, unreadable=frozenset()):
     matched = [entry for entry, blob in saved if _belongs_to(live, blob)]
     if any(entry.id == active_id for entry in matched):
         return None
-    if len(matched) == 1 and active_id not in unreadable:
+    if matched and active_id in unreadable:
+        # The live login might be the labelled account's own, and parking it
+        # under another's name is the fault this guards against. Refused this
+        # time only, like a busy lock.
+        raise RuntimeError(
+            "Could not read %s's saved login to check the live one, so grazr is not swapping now"
+            % _name_of_account(paths, active_id)
+        )
+    if len(matched) == 1:
         labelled = _name_of_account(paths, active_id)
         raise LabelMismatch(
             active_id, labelled, matched[0].id, matched[0].name,
@@ -402,8 +410,6 @@ def _check_label(paths, active_id, live, saved, unreadable=frozenset()):
             % (matched[0].name, paths.config_path, labelled),
         )
     if matched:
-        # Without the labelled account's own slot, "not the labelled one" is
-        # not something that can be said.
         return ". Could not tell which account the live login is: it matches %s" % ", ".join(
             entry.name for entry in matched
         )
