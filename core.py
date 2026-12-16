@@ -140,7 +140,7 @@ def decide(limits, active, accounts, now, thresholds, per_account=None, return_m
     if not needs_rotation(limits, now, thresholds_of(active, thresholds, per_account)):
         sooner = expiring_sooner(limits, active, accounts, now, thresholds, per_account, return_margin)
         return ("rotate", sooner) if sooner else "stay"
-    chosen = next_account(active, accounts, now, thresholds, per_account)
+    chosen = next_account(active, accounts, now, thresholds, per_account, capped)
     if chosen:
         return "rotate", chosen
     # "Every account is spent" would be a claim about accounts that do not exist.
@@ -152,6 +152,11 @@ def decide(limits, active, accounts, now, thresholds, per_account=None, return_m
     # moved into, and an active one below its floor is left whatever the
     # margin: an account without a reserve is drained before one with it.
     drainable = [entry for entry in others if not _keeps_floor(entry.id, thresholds, per_account)]
+    if not drainable:
+        return "exhausted"
+    # An account whose extra usage is spent is never moved into on a margin: it
+    # would only be left again, and the two could trade places for ever.
+    drainable = [entry for entry in drainable if entry.id not in capped]
     if not drainable:
         return "exhausted"
     best = max(drainable, key=lambda entry: _worst_window(entry.snapshot, now, thresholds))
@@ -236,16 +241,22 @@ def expiring_sooner(limits, active, accounts, now, thresholds, per_account=None,
     return None
 
 
-def next_account(active, accounts, now, thresholds, per_account=None):
+def next_account(active, accounts, now, thresholds, per_account=None, capped=frozenset()):
     """The first account in preference order fit to take over, or None. Says
     nothing about whether the active one needs replacing. Each candidate is
-    held to its own thresholds, never to the active account's."""
+    held to its own thresholds, never to the active account's. When the active
+    account's extra usage is spent, one never read is not tried if it is known
+    to be capped or keeps a reserve of its own."""
     for candidate in accounts:
         if candidate.id == active:
             continue
-        if candidate.snapshot is None or _has_headroom(
-            candidate.snapshot, now, thresholds_of(candidate.id, thresholds, per_account)
-        ):
+        if candidate.snapshot is None:
+            if active in capped and (
+                candidate.id in capped or _keeps_floor(candidate.id, thresholds, per_account)
+            ):
+                continue
+            return candidate.id
+        if _has_headroom(candidate.snapshot, now, thresholds_of(candidate.id, thresholds, per_account)):
             return candidate.id
     return None
 

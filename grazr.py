@@ -232,7 +232,12 @@ def act_on(decision, runtime, active_id, limits, enrolled=(), now=None):
     if dry_run:
         return "DRY_RUN: would rotate %s -> %s" % (name_of(active_id), name_of(next_id))
 
-    note = claude.rotate(paths, store, active_id, next_id, limits)
+    options = {}
+    if config.extra_usage_fallback:
+        options["on_arrival"] = lambda arriving: accounts.mark_arriving(
+            paths, arriving, datetime.now(timezone.utc)
+        )
+    note = claude.rotate(paths, store, active_id, next_id, limits, **options)
     accounts.mark_first_reading_due(paths, next_id)
     now = now or datetime.now(timezone.utc)
     per_account = _per_account(config, enrolled)
@@ -247,7 +252,7 @@ def act_on(decision, runtime, active_id, limits, enrolled=(), now=None):
     else:
         why = ""
     if low and config.extra_usage_fallback and active_id in core.capped(
-        accounts.extra_usage_marks(paths, enrolled), now
+        accounts.extra_usage_marks(paths, enrolled, now), now
     ):
         why += ", and its extra usage is spent"
     line = "Rotated %s -> %s%s%s" % (name_of(active_id), name_of(next_id), why, note or "")
@@ -578,6 +583,14 @@ def statusline(runtime=None, payload=None, spawn=subprocess.run, detach=None):
         return 0
     limits = claude.statusline_limits(payload)
     if limits is None:
+        # A refused request can come with no usage block at all, and the
+        # refusal is still worth reading.
+        now = datetime.now(timezone.utc)
+        if config.extra_usage_fallback:
+            enrolled = accounts.load(paths, [])
+            _note_extra_usage(paths, config, enrolled, now)
+            if _capped_and_low(runtime, enrolled, now):
+                (detach or (lambda: _detach_decide(state_dir)))()
         _warn_unreadable(state_dir, payload)
         return 0
     _disarm_unreadable(state_dir, payload)
@@ -598,18 +611,11 @@ def statusline(runtime=None, payload=None, spawn=subprocess.run, detach=None):
         # lack a window that ran out while the account was parked. Either can
         # be the first payload after a swap. Only a reading that lowers a
         # window or opens one is a turn on the new account.
-        arriving = accounts.first_reading_due(paths, active)
-        if core.moved(previous, limits) and arriving:
+        if core.moved(previous, limits) and accounts.first_reading_due(paths, active):
             _log(state_dir, now, "First reading on %s after the swap: %s" % (name, _cost(previous, limits)))
             accounts.mark_first_reading_due(paths, active, due=False)
         accounts.record_snapshot(paths, active, limits)
-        # Until the first turn on the account a swap installed, the cached
-        # reason may be the one a pane still on the account left wrote just
-        # after the swap, so it is not read as this account's.
-        if config.extra_usage_fallback and not arriving:
-            present, reason = claude.extra_usage_reason(paths)
-            if present:
-                accounts.record_extra_usage(paths, active, reason, now)
+        _note_extra_usage(paths, config, enrolled, now)
         # A parked account is the one grazr chose to leave, so what its window
         # had left when it ran out is the number that says whether leaving was
         # right. Nobody reads for it, so its record is checked here instead,
@@ -634,6 +640,32 @@ def statusline(runtime=None, payload=None, spawn=subprocess.run, detach=None):
         return 0
     (detach or (lambda: _detach_decide(state_dir)))()
     return 0
+
+
+def _note_extra_usage(paths, config, enrolled, now):
+    """Record the extra-usage reason Claude cached, against the login it was
+    cached for. One read of the file gives both, and nothing happens at all
+    unless the fallback is on."""
+    if not config.extra_usage_fallback:
+        return
+    identity, present, reason = claude.label_and_reason(paths)
+    if identity and present and any(entry.id == identity for entry in enrolled):
+        accounts.record_extra_usage(paths, identity, present, reason, now)
+
+
+def _capped_and_low(runtime, enrolled, now):
+    """The account in use has spent its extra usage and its stored reading is
+    already below its thresholds: the decision can start from that reading."""
+    paths, _, _, config = runtime
+    active = claude.active_account(paths)
+    limits = _latest_reading(paths, active)
+    if not isinstance(limits, list) or not any(entry.id == active for entry in enrolled):
+        return False
+    if active not in core.capped(accounts.extra_usage_marks(paths, enrolled, now), now):
+        return False
+    return core.needs_rotation(
+        limits, now, core.thresholds_of(active, config.thresholds, _per_account(config, enrolled))
+    )
 
 
 def _log_leftovers(state_dir, now, name, expired):
@@ -768,7 +800,7 @@ def decide(runtime=None):
         per_account = _per_account(config, enrolled)
         skips, forced = [], False
         capped = (
-            core.capped(accounts.extra_usage_marks(paths, enrolled), now)
+            core.capped(accounts.extra_usage_marks(paths, enrolled, now), now)
             if config.extra_usage_fallback else frozenset()
         )
         try:

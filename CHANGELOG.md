@@ -10,8 +10,12 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `EXTRA_USAGE_FALLBACK=1`, off by default: when every account is low and the
   one in use has spent its paid extra usage, move to one whose is not known to
-  be spent. It can spend money on another seat, so it must be turned on. The
-  reason Claude caches is ignored until the first turn after a swap. By
+  be spent. It can spend money on another seat, so it must be turned on. Marks
+  live in a small file of their own and are kept in epoch seconds. The reason
+  is read with the account it was cached for, and ignored for five minutes for
+  an account a swap is installing. A refused request with no usage block is
+  still read. No account whose extra usage is spent is moved into on a margin,
+  so two accounts cannot trade places. With the setting off, nothing runs. By
   StephenBrowettSendient, upstream pull request 15.
 
 ## 0.6.1-sendient.1 - 2026-12-16
@@ -30,9 +34,11 @@ carries a suffix so it cannot collide with a later upstream 0.6.1.
   works.
 - A swap that was interrupted is recognised in more cases, such as after a
   token refresh or a new sign-in. When the live login cannot be matched to
-  either account, grazr leaves it alone and says so. The exception is an
-  outgoing login that was never saved and that Claude then refreshed: grazr
-  clears the marker and starts a fresh swap.
+  either account, grazr leaves it alone and says so. There are two exceptions,
+  where it clears the marker and starts a fresh swap: an outgoing login that
+  was never saved and that Claude then refreshed, and a saved copy that was
+  deliberately kept when the live refresh expiry differs from the one recorded
+  for the arriving login, as after a new sign-in.
 - A swap refuses when the live login is a copy of a different enrolled
   account's than the one `~/.claude.json` names. It matches an exact copy, or a
   refresh expiry within one second. With no match, or a tie, it swaps as

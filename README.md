@@ -99,6 +99,10 @@ herdr plugin install Sendient/sendient-grazr
 herdr plugin install wazum/herdr-grazr
 ```
 
+After installing or updating, run `herdr plugin action invoke tag --plugin wazum.grazr`.
+Herdr puts each install in a new folder and does not run the startup hook, so
+the status line keeps running the old version until then.
+
 Then enrol each account:
 
 ```sh
@@ -228,22 +232,31 @@ only when every account is already below its thresholds, *grazr* moves a
 capped account to the one with the most included usage left whose extra usage
 is not known to be spent. It never moves into a capped account, never into one
 that keeps a reserve of its own, and the normal rules take over when a window
-resets.
+resets. With the setting off, none of this runs: nothing is read or written.
 
 **This can spend money on another seat.** Without it, *grazr* stays on the
 capped account and you stop at its cap. With it, you carry on until the next
 account's cap, and that account may have a high one or none.
 
 How it knows: after each response Claude stores the server's reason for
-refusing extra usage in `~/.claude.json`, and *grazr* records it against the
-account in use. A mark lasts until the first of the next month (UTC), which is
-a guess, since Claude does not store when a cap resets, or until a reading
-shows extra usage available again. A reason that covers the whole organisation
-marks every account in it. The reason is ignored until the first turn after a
-swap, since a pane still on the old account can write it just after one. A
-pane that does so later can still leave a wrong mark on the account in use,
-until its next response clears it. It assumes Claude runs the status line
-after a refused request; if it does not, nothing is marked and nothing moves.
+refusing extra usage in `~/.claude.json`. *grazr* reads it together with the
+account named in the same file, and keeps a mark for that account in its own
+small file. A recognised cap sets the mark, and a reason that is present and
+empty clears it. Anything else, `fetch_error` included, changes nothing. A
+reason that covers the whole organisation marks every account in it. For the
+account a swap is installing, reasons are ignored for five minutes after the
+swap, since a pane still on the old account can write one just after it.
+
+Assumptions, none of which *grazr* can show from Claude's files or docs:
+
+- A mark lasts until the first of the next month (UTC), or until a reading
+  shows extra usage available again. Claude does not store when a cap resets,
+  so the month is a guess.
+- Claude runs the status line after a refused request, with the old figures or
+  with no usage block at all. If it does not, nothing is marked and nothing
+  moves.
+- The five minutes are enough for a delayed pane to finish. A pane that writes
+  a reason later can still leave a wrong mark until the next response clears it.
 
 ### Turn Herdr's toasts on
 

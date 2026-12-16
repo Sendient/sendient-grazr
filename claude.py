@@ -152,20 +152,23 @@ def _from_unix(seconds):
     return datetime.fromtimestamp(round(seconds / 60) * 60, timezone.utc)
 
 
-def extra_usage_reason(paths):
-    """(present, reason) for the extra-usage state Claude cached for the live
-    login. Absent right after a swap, since rotate drops the key with the other
-    account-scoped caches; None when the last response carried no reason,
+def label_and_reason(paths):
+    """(account id, present, reason) from one read of ~/.claude.json, so the
+    reason is attributed to the login it was cached for. `present` is False
+    when the key is absent, as it is right after a swap, or holds anything but
+    text or null; the reason is None when the last response carried none,
     which means extra usage was not refused."""
     try:
         with open(paths.config_path) as handle:
             config = json.load(handle)
-    except (OSError, ValueError):
-        return False, None
-    if not isinstance(config, dict) or "cachedExtraUsageDisabledReason" not in config:
-        return False, None
-    reason = config["cachedExtraUsageDisabledReason"]
-    return True, reason if isinstance(reason, str) else None
+        label = (config.get("oauthAccount") or {}).get("accountUuid") or None
+    except (OSError, ValueError, AttributeError):
+        return None, False, None
+    label = label.lower() if isinstance(label, str) else None
+    reason = config.get("cachedExtraUsageDisabledReason", False)
+    if reason is False or not (reason is None or isinstance(reason, str)):
+        return label, False, None
+    return label, True, reason
 
 
 def active_account(paths):
@@ -242,11 +245,13 @@ class LabelMismatch(RuntimeError):
         self.matched, self.matched_name = matched, matched_name
 
 
-def rotate(paths, store, active_id, next_id, snapshot):
+def rotate(paths, store, active_id, next_id, snapshot, on_arrival=None):
     """Park the live credential under the account leaving, install the one
     arriving, and move the identity with it. Every refusal happens before the
     first write, and a failure part-way is resumed by the next attempt rather
-    than parked over."""
+    than parked over. `on_arrival(account)` is called before anything moves, or
+    before an interrupted swap's identity is written, so a caller can note which
+    account is arriving."""
     active_id = active_id.lower() if isinstance(active_id, str) else active_id
     override = settings_auth_override(paths.config_dir)
     if override:
@@ -306,6 +311,8 @@ def rotate(paths, store, active_id, next_id, snapshot):
             # The marker goes first, so a retry can tell how far this got.
             keeping = _would_lose_a_working_login(store, active_id, parking)
             _write_swap_marker(paths, active_id, next_id, parking, keeping, arriving)
+            if on_arrival:
+                on_arrival(next_id)
             if keeping:
                 kept = ". The live login was signed out, so the saved copy of the account it left was kept"
             else:
@@ -314,6 +321,8 @@ def rotate(paths, store, active_id, next_id, snapshot):
             store.write_live(_carry_shared_keys(arriving, leaving))
             renew()
         elif pending["next"] != next_id:
+            if on_arrival:
+                on_arrival(pending["next"])
             _merge_oauth_account(
                 paths.config_path, accounts.read(paths, pending["next"])["oauthAccount"]
             )
@@ -321,6 +330,9 @@ def rotate(paths, store, active_id, next_id, snapshot):
             raise RuntimeError(
                 "Finished a swap to %s that had been interrupted. Try again" % pending["next"]
             )
+        else:
+            if on_arrival:
+                on_arrival(next_id)
         _merge_oauth_account(paths.config_path, identity)
         _clear_swap_marker(paths)
 

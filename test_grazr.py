@@ -1719,6 +1719,46 @@ class RotateTest(unittest.TestCase):
 
         self.assertLessEqual(longest[0], 2)
 
+    def test_the_arriving_account_is_noted_before_anything_moves(self):
+        arrivals = []
+
+        def noting(account):
+            arrivals.append((account, list(self.store.events)))
+
+        self.run_rotate_with(noting)
+
+        self.assertEqual(arrivals, [("uuid-personal", [])])
+
+    def run_rotate_with(self, on_arrival):
+        claude.rotate(self.paths, self.store, "uuid-work", "uuid-personal", None, on_arrival=on_arrival)
+
+    def test_a_resumed_swap_notes_its_arrival_before_writing_the_identity(self):
+        self.store.live = _login(access="work", refresh_at=self.WORK_EXPIRY)
+        self.store.parked["uuid-personal"] = _login(access="personal", refresh_at=self.PERSONAL_EXPIRY)
+        self.run_rotate_interrupted_after_the_credential_moved()
+        arrivals = []
+
+        def noting(account):
+            with open(self.config_path) as handle:
+                arrivals.append((account, json.load(handle)["oauthAccount"]["accountUuid"]))
+
+        self.run_rotate_with(noting)
+
+        self.assertEqual(arrivals, [("uuid-personal", "uuid-work")])
+
+    def test_finishing_a_swap_to_the_other_account_notes_that_one_as_arriving(self):
+        self.write_account("uuid-third", {"name": "third", "oauthAccount": {"accountUuid": "uuid-third"}})
+        self.store.parked["uuid-third"] = _login(access="third")
+        self.store.live = _login(access="work", refresh_at=self.WORK_EXPIRY)
+        self.store.parked["uuid-personal"] = _login(access="personal", refresh_at=self.PERSONAL_EXPIRY)
+        self.run_rotate_interrupted_after_the_credential_moved()
+        arrivals = []
+
+        with self.assertRaises(RuntimeError):
+            claude.rotate(self.paths, self.store, "uuid-work", "uuid-third", None, on_arrival=arrivals.append)
+
+        self.assertEqual(arrivals, ["uuid-personal"])
+
     def test_a_live_login_with_no_refresh_expiry_carries_on(self):
         self.store.live = _login(access="live", refresh_expires_in_days=None)
         self.store.parked["uuid-personal"] = _login(access="personal")
@@ -3164,7 +3204,8 @@ class EnrolledPairFixture(unittest.TestCase):
         self.tags = []
         self.lock_free_while_tagging = []
 
-    def record_rotation(self, *arguments):
+    def record_rotation(self, *arguments, **options):
+        self.options = options
         if getattr(self, "raises", None):
             raise self.raises
         if self.refusal:
@@ -5139,72 +5180,145 @@ class ReserveEndsWithTheWeekTest(unittest.TestCase):
 
 
 class ExtraUsageFallbackTest(unittest.TestCase):
-    """5 Nov 2026, 14:20 UTC: every account below its thresholds, the active one
-    on paid extra usage until its individual spend cap ran out, and grazr
-    stayed because no other account was ten points better off."""
+    """Every account below its thresholds, the one in use on paid extra usage
+    until its individual spend cap ran out, and grazr stayed because no other
+    account was ten points better off."""
 
     T = {"session": 15, "weekly": 10}
     NOW = datetime(2026, 11, 5, 14, 20, tzinfo=timezone.utc)
+    SOON = datetime(2026, 11, 5, 17, 0, tzinfo=timezone.utc)
 
-    def stephen(self, session=0):
+    def alpha(self, session=0):
         return [
             Limit("session", None, "session", session, datetime(2026, 11, 5, 15, 20, tzinfo=timezone.utc)),
             Limit("weekly_all", None, "weekly", 65, datetime(2026, 11, 11, 21, 0, tzinfo=timezone.utc)),
         ]
 
-    def browett(self, weekly=8):
+    def beta(self, weekly=8):
         return [Limit("weekly_all", None, "weekly", weekly, datetime(2026, 11, 7, 4, 0, tzinfo=timezone.utc))]
 
-    def dot(self):
+    def gamma(self):
         return [Limit("weekly_all", None, "weekly", 7, datetime(2026, 11, 6, 16, 0, tzinfo=timezone.utc))]
 
-    def enrolled(self, stephen=None):
+    def enrolled(self, alpha=None):
         return [
-            account_named("Stephen.Browett", "browett", self.browett()),
-            account_named("stephen-dot", "dot", self.dot()),
-            account_named("stephen", "stephen", stephen or self.stephen()),
+            account_named("beta", "beta", self.beta()),
+            account_named("gamma", "gamma", self.gamma()),
+            account_named("alpha", "alpha", alpha or self.alpha()),
         ]
 
-    def decide_on(self, active, limits, capped, now=None, accounts_=None):
-        return decide(limits, active, accounts_ or self.enrolled(), now or self.NOW, self.T, capped=frozenset(capped))
+    def decide_on(self, active, limits, capped, now=None, accounts_=None, per_account=None):
+        return decide(
+            limits, active, accounts_ or self.enrolled(), now or self.NOW, self.T,
+            per_account=per_account, capped=frozenset(capped),
+        )
 
     def test_without_a_cap_on_record_it_still_stays(self):
-        self.assertEqual(self.decide_on("stephen", self.stephen(), ()), "exhausted")
+        self.assertEqual(self.decide_on("alpha", self.alpha(), ()), "exhausted")
 
     def test_a_capped_active_account_moves_to_one_with_extra_usage_left(self):
-        self.assertEqual(self.decide_on("stephen", self.stephen(), {"stephen"}), ("rotate", "browett"))
+        self.assertEqual(self.decide_on("alpha", self.alpha(), {"alpha"}), ("rotate", "beta"))
 
     def test_it_does_not_move_back_into_the_capped_account(self):
-        """On Stephen.Browett, below threshold and not capped: it stays, and the
-        capped account is never chosen by the fallback."""
-        self.assertEqual(self.decide_on("browett", self.browett(), {"stephen"}), "exhausted")
+        self.assertEqual(self.decide_on("beta", self.beta(), {"alpha"}), "exhausted")
 
     def test_the_next_cap_moves_on_to_the_last_account(self):
-        self.assertEqual(self.decide_on("browett", self.browett(), {"stephen", "browett"}), ("rotate", "dot"))
+        self.assertEqual(self.decide_on("beta", self.beta(), {"alpha", "beta"}), ("rotate", "gamma"))
 
     def test_every_account_capped_is_exhausted(self):
-        self.assertEqual(self.decide_on("dot", self.dot(), {"stephen", "browett", "dot"}), "exhausted")
+        self.assertEqual(self.decide_on("gamma", self.gamma(), {"alpha", "beta", "gamma"}), "exhausted")
 
     def test_included_usage_back_on_the_capped_account_takes_it_back(self):
-        """At 15:20 stephen's session resets: it has included usage again, so
-        the ordinary rule returns to it whatever its extra usage says."""
+        """At 15:20 alpha's session resets: it has included usage again, so the
+        ordinary rule returns to it whatever its extra usage says."""
         later = datetime(2026, 11, 5, 15, 21, tzinfo=timezone.utc)
         fresh = [Limit("weekly_all", None, "weekly", 65, datetime(2026, 11, 11, 21, 0, tzinfo=timezone.utc))]
         self.assertEqual(
-            self.decide_on("browett", self.browett(), {"stephen"}, now=later, accounts_=self.enrolled(fresh)),
-            ("rotate", "stephen"),
+            self.decide_on("beta", self.beta(), {"alpha"}, now=later, accounts_=self.enrolled(fresh)),
+            ("rotate", "alpha"),
         )
 
     def test_an_account_never_read_is_tried(self):
-        unread = [account_named("new", "new", None), account_named("stephen", "stephen", self.stephen())]
-        self.assertEqual(self.decide_on("stephen", self.stephen(), {"stephen"}, accounts_=unread), ("rotate", "new"))
+        unread = [account_named("new", "new", None), account_named("alpha", "alpha", self.alpha())]
+        self.assertEqual(self.decide_on("alpha", self.alpha(), {"alpha"}, accounts_=unread), ("rotate", "new"))
 
     def test_a_reserve_of_its_own_is_never_raided(self):
-        decision = decide(
-            self.stephen(), "stephen", self.enrolled(), self.NOW, self.T,
-            per_account={"browett": {"weekly": 20}, "dot": {"weekly": 20}}, capped=frozenset({"stephen"}),
+        self.assertEqual(
+            self.decide_on(
+                "alpha", self.alpha(), {"alpha"},
+                per_account={"beta": {"weekly": 20}, "gamma": {"weekly": 20}},
+            ),
+            "exhausted",
         )
-        self.assertEqual(decision, "exhausted")
+
+    def test_an_unread_account_known_to_be_capped_is_not_tried_by_a_capped_one(self):
+        unread = [account_named("new", "new", None), account_named("alpha", "alpha", self.alpha())]
+        self.assertEqual(
+            self.decide_on("alpha", self.alpha(), {"alpha", "new"}, accounts_=unread), "exhausted"
+        )
+
+    def test_an_unread_account_with_a_reserve_is_not_tried_by_a_capped_one(self):
+        unread = [account_named("new", "new", None), account_named("alpha", "alpha", self.alpha())]
+        self.assertEqual(
+            self.decide_on("alpha", self.alpha(), {"alpha"}, accounts_=unread, per_account={"new": {"weekly": 30}}),
+            "exhausted",
+        )
+
+    def test_an_uncapped_account_is_not_moved_into_a_capped_one_on_a_margin(self):
+        """A capped account at 12% and an uncapped one at 0% would otherwise
+        trade places for ever."""
+        capped_better = [
+            account_named("alpha", "alpha", [Limit("weekly_all", None, "weekly", 0, datetime(2026, 11, 7, 4, tzinfo=timezone.utc))]),
+            account_named("beta", "beta", [Limit("weekly_all", None, "weekly", 12, datetime(2026, 11, 7, 4, tzinfo=timezone.utc))]),
+        ]
+        self.assertEqual(
+            decide(capped_better[0].snapshot, "alpha", capped_better, self.NOW, {"weekly": 50}, capped=frozenset({"beta"})),
+            "exhausted",
+        )
+
+    def settle(self, accounts_, capped, start):
+        """Decide over and over on frozen readings, moving as told. It must
+        stop moving, and never come back to an account it has left."""
+        active, visited = start, [start]
+        for _ in range(10):
+            readings = next(entry.snapshot for entry in accounts_ if entry.id == active)
+            decision = decide(readings, active, accounts_, self.NOW, {"weekly": 50}, capped=frozenset(capped))
+            if not isinstance(decision, tuple):
+                return active, visited
+            self.moves += 1
+            active = decision[1]
+            self.assertNotIn(active, visited, "moved back into %s: %s" % (active, visited))
+            visited.append(active)
+        self.fail("never settled: %s" % visited)
+
+    def test_two_accounts_settle(self):
+        self.moves = 0
+        for left in range(0, 15):
+            for right in range(0, 15):
+                for capped in ((), ("a",), ("b",), ("a", "b")):
+                    for start in ("a", "b"):
+                        pair = [
+                            account("a", [limit("weekly", left, "weekly_all", resets_at=self.SOON)]),
+                            account("b", [limit("weekly", right, "weekly_all", resets_at=self.SOON)]),
+                        ]
+                        with self.subTest(left=left, right=right, capped=capped, start=start):
+                            self.settle(pair, capped, start)
+        self.assertGreater(self.moves, 0, "the test never moved, so proves nothing")
+
+    def test_three_accounts_settle(self):
+        import itertools
+
+        self.moves = 0
+        for readings in itertools.product((0, 5, 9, 12), repeat=3):
+            for capped in ((), ("a",), ("b",), ("c",), ("a", "b"), ("a", "c"), ("b", "c"), ("a", "b", "c")):
+                for start in ("a", "b", "c"):
+                    trio = [
+                        account(name, [limit("weekly", remaining, "weekly_all", resets_at=self.SOON)])
+                        for name, remaining in zip("abc", readings)
+                    ]
+                    with self.subTest(readings=readings, capped=capped, start=start):
+                        self.settle(trio, capped, start)
+        self.assertGreater(self.moves, 0, "the test never moved, so proves nothing")
 
 
 class CappedTest(unittest.TestCase):
@@ -5233,17 +5347,171 @@ class CappedTest(unittest.TestCase):
         self.assertEqual(core.capped([("a", "org", "fetch_error", self.SEEN)], self.SEEN), frozenset())
 
 
+class ExtraUsageMarksTest(unittest.TestCase):
+    """Marks live in a file of their own, are kept as seen, and a bad entry is
+    ignored rather than raised over."""
+
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.directory, True)
+        self.paths = claude.Paths(
+            config_path=os.path.join(self.directory, ".claude.json"),
+            config_dir=self.directory,
+            accounts_dir=self.directory,
+        )
+        self.now = datetime(2026, 11, 5, 14, 20, tzinfo=timezone.utc)
+        for identifier in ("a", "b"):
+            accounts.write(self.paths, identifier, {"name": identifier, "oauthAccount": {"organizationUuid": "org"}})
+        self.enrolled = [account("a"), account("b")]
+
+    def marks(self):
+        return {entry[0]: entry[2] for entry in accounts.extra_usage_marks(self.paths, self.enrolled, self.now)}
+
+    def store(self, marks):
+        with open(os.path.join(self.directory, accounts.EXTRA_USAGE_FILE), "w") as handle:
+            json.dump({"marks": marks}, handle)
+
+    def test_a_recognised_cap_is_recorded_as_epoch_seconds(self):
+        accounts.record_extra_usage(self.paths, "a", True, "org_spend_cap_reached", self.now)
+
+        with open(os.path.join(self.directory, accounts.EXTRA_USAGE_FILE)) as handle:
+            self.assertEqual(json.load(handle)["marks"]["a"]["at"], self.now.timestamp())
+        self.assertEqual(self.marks(), {"a": "org_spend_cap_reached", "b": None})
+
+    def test_recording_leaves_the_account_files_alone(self):
+        accounts.record_snapshot(self.paths, "a", [limit("session", 40)])
+        before = accounts.read(self.paths, "a")
+
+        accounts.record_extra_usage(self.paths, "a", True, "org_spend_cap_reached", self.now)
+
+        self.assertEqual(accounts.read(self.paths, "a"), before)
+
+    def test_the_same_cap_seen_again_keeps_its_first_time(self):
+        accounts.record_extra_usage(self.paths, "a", True, "org_spend_cap_reached", self.now)
+        accounts.record_extra_usage(self.paths, "a", True, "org_spend_cap_reached", self.now + timedelta(hours=2))
+
+        with open(os.path.join(self.directory, accounts.EXTRA_USAGE_FILE)) as handle:
+            self.assertEqual(json.load(handle)["marks"]["a"]["at"], self.now.timestamp())
+
+    def test_a_cap_still_seen_after_its_mark_lapsed_is_marked_afresh(self):
+        accounts.record_extra_usage(self.paths, "a", True, "org_spend_cap_reached", self.now)
+        later = datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc)
+
+        accounts.record_extra_usage(self.paths, "a", True, "org_spend_cap_reached", later)
+
+        self.now = later
+        self.assertEqual(self.marks()["a"], "org_spend_cap_reached")
+
+    def test_a_present_empty_reason_clears_the_mark(self):
+        for cleared in (None, ""):
+            with self.subTest(cleared=cleared):
+                accounts.record_extra_usage(self.paths, "a", True, "org_spend_cap_reached", self.now)
+                accounts.record_extra_usage(self.paths, "a", True, cleared, self.now)
+                self.assertIsNone(self.marks()["a"])
+
+    def test_anything_else_changes_nothing(self):
+        accounts.record_extra_usage(self.paths, "a", True, "org_spend_cap_reached", self.now)
+
+        for reason in ("fetch_error", "something_new"):
+            accounts.record_extra_usage(self.paths, "a", True, reason, self.now)
+        accounts.record_extra_usage(self.paths, "a", False, None, self.now)
+
+        self.assertEqual(self.marks()["a"], "org_spend_cap_reached")
+
+    def test_a_month_boundary_is_not_rounded_across(self):
+        """23:59:50 on the last day of a month is still that month."""
+        seen = datetime(2026, 11, 30, 23, 59, 50, tzinfo=timezone.utc)
+        accounts.record_extra_usage(self.paths, "a", True, "org_spend_cap_reached", seen)
+
+        self.now = datetime(2026, 12, 1, 0, 0, 5, tzinfo=timezone.utc)
+        self.assertIsNone(self.marks()["a"])
+
+    def test_a_bad_entry_is_ignored_and_never_raises(self):
+        now = self.now.timestamp()
+        for bad in (
+            {"reason": "org_spend_cap_reached", "at": "yesterday"},
+            {"reason": "org_spend_cap_reached", "at": 1e300},
+            {"reason": "org_spend_cap_reached", "at": -1e300},
+            {"reason": "org_spend_cap_reached", "at": float("nan")},
+            {"reason": "org_spend_cap_reached", "at": True},
+            {"reason": 7, "at": now},
+            {"reason": "org_spend_cap_reached"},
+            "garbage",
+            None,
+            [],
+        ):
+            with self.subTest(bad=bad):
+                self.store({"a": bad})
+                self.assertIsNone(self.marks()["a"])
+
+    def test_a_mark_from_the_future_is_not_believed(self):
+        self.store({"a": {"reason": "org_spend_cap_reached", "at": self.now.timestamp() + 3600}})
+        self.assertIsNone(self.marks()["a"])
+
+    def test_a_little_clock_skew_is_allowed(self):
+        self.store({"a": {"reason": "org_spend_cap_reached", "at": self.now.timestamp() + 30}})
+        self.assertEqual(self.marks()["a"], "org_spend_cap_reached")
+
+    def test_a_broken_file_reads_as_no_marks(self):
+        with open(os.path.join(self.directory, accounts.EXTRA_USAGE_FILE), "w") as handle:
+            handle.write("{not json")
+        self.assertEqual(self.marks(), {"a": None, "b": None})
+
+    def test_reasons_for_an_arriving_account_are_ignored_for_five_minutes(self):
+        accounts.mark_arriving(self.paths, "a", self.now)
+
+        accounts.record_extra_usage(self.paths, "a", True, "org_spend_cap_reached", self.now + timedelta(minutes=4))
+        self.assertIsNone(self.marks()["a"])
+
+        accounts.record_extra_usage(self.paths, "a", True, "org_spend_cap_reached", self.now + timedelta(minutes=6))
+        self.now += timedelta(minutes=6)
+        self.assertEqual(self.marks()["a"], "org_spend_cap_reached")
+
+    def test_the_guard_covers_only_the_arriving_account(self):
+        accounts.mark_arriving(self.paths, "a", self.now)
+
+        accounts.record_extra_usage(self.paths, "b", True, "org_spend_cap_reached", self.now)
+
+        self.assertEqual(self.marks()["b"], "org_spend_cap_reached")
+
+
+class LabelAndReasonTest(unittest.TestCase):
+    def read(self, config):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        path = os.path.join(directory, ".claude.json")
+        with open(path, "w") as handle:
+            json.dump(config, handle)
+        return claude.label_and_reason(claude.Paths(path, directory, directory))
+
+    def test_the_label_and_the_reason_come_from_one_read(self):
+        config = {"oauthAccount": {"accountUuid": "ABC"}, "cachedExtraUsageDisabledReason": "out_of_credits"}
+        self.assertEqual(self.read(config), ("abc", True, "out_of_credits"))
+
+    def test_an_absent_key_is_not_present(self):
+        self.assertEqual(self.read({"oauthAccount": {"accountUuid": "abc"}}), ("abc", False, None))
+
+    def test_null_is_present_with_no_reason(self):
+        config = {"oauthAccount": {"accountUuid": "abc"}, "cachedExtraUsageDisabledReason": None}
+        self.assertEqual(self.read(config), ("abc", True, None))
+
+    def test_a_value_that_is_not_text_is_not_present(self):
+        config = {"oauthAccount": {"accountUuid": "abc"}, "cachedExtraUsageDisabledReason": 7}
+        self.assertEqual(self.read(config), ("abc", False, None))
+
+
 class ExtraUsageStatuslineTest(EnrolledPairFixture):
-    """The cap is read from what Claude caches in .claude.json after every
-    response, marked on the active account, and used by the decision."""
+    """The reason is read from what Claude caches in .claude.json after every
+    response, recorded against the login it was cached for, and used by the
+    decision. All of it only when the switch is on."""
 
     def setUp(self):
         super().setUp()
         self.write_account_snapshot("uuid-personal", 5)
         self.write_config('ACCOUNTS="work personal"\nEXTRA_USAGE_FALLBACK=1\n')
 
-    def login_with(self, reason, present=True):
-        config = {"oauthAccount": {"accountUuid": "uuid-work"}}
+    def login_with(self, reason, present=True, who="uuid-work"):
+        config = {"oauthAccount": {"accountUuid": who}}
         if present:
             config["cachedExtraUsageDisabledReason"] = reason
         with open(os.path.join(self.claude_dir, ".claude.json"), "w") as handle:
@@ -5253,9 +5521,19 @@ class ExtraUsageStatuslineTest(EnrolledPairFixture):
         payload = json.dumps({"rate_limits": {"five_hour": {"used_percentage": used, "resets_at": None}}})
         return self.invoke(lambda runtime: grazr.statusline(runtime, payload, detach=lambda: grazr.decide(runtime)))
 
-    def stored(self, identifier):
-        with open(os.path.join(self.state_dir, "accounts", identifier + ".json")) as handle:
-            return json.load(handle)
+    def marks_file(self):
+        return os.path.join(self.state_dir, "accounts", accounts.EXTRA_USAGE_FILE)
+
+    def marked(self):
+        try:
+            with open(self.marks_file()) as handle:
+                return json.load(handle)["marks"]
+        except OSError:
+            return {}
+
+    def logged(self):
+        with open(os.path.join(self.state_dir, "grazr.log")) as handle:
+            return handle.read()
 
     def test_without_a_cap_it_stays_on_the_spent_account(self):
         self.login_with(None)
@@ -5266,42 +5544,102 @@ class ExtraUsageStatuslineTest(EnrolledPairFixture):
         self.login_with("org_spend_cap_reached")
         self.run_statusline()
         self.assertEqual(self.rotations[0][2:4], ("uuid-work", "uuid-personal"))
-        self.assertEqual(self.stored("uuid-work")["extra_usage"]["reason"], "org_spend_cap_reached")
-        with open(os.path.join(self.state_dir, "grazr.log")) as handle:
-            self.assertIn("and its extra usage is spent", handle.read())
+        self.assertEqual(self.marked()["uuid-work"]["reason"], "org_spend_cap_reached")
+        self.assertIn("and its extra usage is spent", self.logged())
+
+    def test_the_swap_notes_the_arriving_account_before_it_commits(self):
+        self.login_with("org_spend_cap_reached")
+        self.run_statusline()
+
+        self.assertIn("on_arrival", self.options)
+
+    def test_a_reason_cached_for_the_arriving_account_is_not_read(self):
+        """A pane still on the account that was left can rewrite the shared
+        reason just after the swap."""
+        accounts.mark_arriving(self.runtime().paths, "uuid-work", datetime.now(timezone.utc))
+        self.login_with("org_spend_cap_reached")
+
+        self.run_statusline(used=50)
+
+        self.assertEqual(self.marked(), {})
+
+    def test_the_reason_is_attributed_to_the_login_in_the_file_it_came_from(self):
+        """Two reads could straddle a swap, so the identity and the reason
+        come from one."""
+        self.login_with("org_spend_cap_reached", who="uuid-personal")
+
+        with mock.patch.object(claude, "active_account", lambda paths: "uuid-work"):
+            self.run_statusline(used=50)
+
+        self.assertEqual(list(self.marked()), ["uuid-personal"])
+
+    def test_a_refused_request_with_no_usage_block_is_still_read_and_acted_on(self):
+        """The stored reading already shows the account below its thresholds."""
+        self.write_account_snapshot("uuid-work", 5)
+        self.login_with("org_spend_cap_reached")
+        payload = json.dumps({"model": "x"})
+
+        self.invoke(lambda runtime: grazr.statusline(runtime, payload, detach=lambda: grazr.decide(runtime)))
+
+        self.assertEqual(self.marked()["uuid-work"]["reason"], "org_spend_cap_reached")
+        self.assertEqual(self.rotations[0][2:4], ("uuid-work", "uuid-personal"))
 
     def test_extra_usage_available_again_clears_the_mark(self):
         self.login_with("org_spend_cap_reached")
-        self.invoke(lambda runtime: grazr.statusline(runtime, json.dumps(
-            {"rate_limits": {"five_hour": {"used_percentage": 10, "resets_at": None}}}), detach=lambda: None))
+        self.run_statusline(used=10)
         self.login_with(None)
-        self.invoke(lambda runtime: grazr.statusline(runtime, json.dumps(
-            {"rate_limits": {"five_hour": {"used_percentage": 11, "resets_at": None}}}), detach=lambda: None))
-        self.assertNotIn("extra_usage", self.stored("uuid-work"))
+        self.run_statusline(used=11)
+        self.assertNotIn("uuid-work", self.marked())
 
     def test_a_key_missing_after_a_swap_leaves_the_mark_alone(self):
         self.login_with("org_spend_cap_reached")
-        self.invoke(lambda runtime: grazr.statusline(runtime, json.dumps(
-            {"rate_limits": {"five_hour": {"used_percentage": 10, "resets_at": None}}}), detach=lambda: None))
+        self.run_statusline(used=10)
         self.login_with(None, present=False)
-        self.invoke(lambda runtime: grazr.statusline(runtime, json.dumps(
-            {"rate_limits": {"five_hour": {"used_percentage": 11, "resets_at": None}}}), detach=lambda: None))
-        self.assertEqual(self.stored("uuid-work")["extra_usage"]["reason"], "org_spend_cap_reached")
+        self.run_statusline(used=11)
+        self.assertEqual(self.marked()["uuid-work"]["reason"], "org_spend_cap_reached")
 
-    def test_dry_run_only_logs_it(self):
-        self.write_config('ACCOUNTS="work personal"\nDRY_RUN=1\nEXTRA_USAGE_FALLBACK=1\n')
+    def test_a_transient_reason_does_not_clear_a_mark(self):
         self.login_with("org_spend_cap_reached")
-        _, printed = self.run_statusline()
-        self.assertEqual(self.rotations, [])
+        self.run_statusline(used=10)
+        self.login_with("fetch_error")
+        self.run_statusline(used=11)
+        self.assertEqual(self.marked()["uuid-work"]["reason"], "org_spend_cap_reached")
 
-    def test_it_is_off_unless_the_setting_turns_it_on(self):
-        self.write_config('ACCOUNTS="work personal"\n')
+    def test_dry_run_decides_and_logs_but_never_swaps(self):
+        self.write_config('ACCOUNTS="work personal"\nDRY_RUN=1\nEXTRA_USAGE_FALLBACK=1\n')
         self.login_with("org_spend_cap_reached")
 
         self.run_statusline()
 
         self.assertEqual(self.rotations, [])
-        self.assertNotIn("extra_usage", self.stored("uuid-work"))
+        self.assertIn("DRY_RUN: would rotate work -> personal", self.logged())
+
+    def test_it_is_off_unless_the_setting_turns_it_on(self):
+        """No file made, none read, and the decision is main's. Old marks on
+        disk change nothing and are left byte for byte as they were."""
+        self.write_config('ACCOUNTS="work personal"\n')
+        old = json.dumps({"marks": {"uuid-work": {"reason": "org_spend_cap_reached", "at": time.time()}}})
+        with open(self.marks_file(), "w") as handle:
+            handle.write(old)
+        self.login_with("org_spend_cap_reached")
+
+        with mock.patch.object(accounts, "extra_usage_marks", side_effect=AssertionError("read")), \
+                mock.patch.object(claude, "label_and_reason", side_effect=AssertionError("read")):
+            self.run_statusline()
+            self.invoke(grazr.decide)
+
+        self.assertEqual(self.rotations, [])
+        self.assertNotIn("on_arrival", getattr(self, "options", {}))
+        with open(self.marks_file()) as handle:
+            self.assertEqual(handle.read(), old)
+
+    def test_off_makes_no_file(self):
+        self.write_config('ACCOUNTS="work personal"\n')
+        self.login_with("org_spend_cap_reached")
+
+        self.run_statusline()
+
+        self.assertFalse(os.path.exists(self.marks_file()))
 
     def test_the_setting_is_read_from_the_config(self):
         path = os.path.join(self.state_dir, "config.env")
@@ -5309,22 +5647,6 @@ class ExtraUsageStatuslineTest(EnrolledPairFixture):
         self.assertFalse(grazr.load_config(path).extra_usage_fallback)
         self.write_config("EXTRA_USAGE_FALLBACK=1\n")
         self.assertTrue(grazr.load_config(path).extra_usage_fallback)
-
-    def test_a_reason_cached_before_the_first_turn_after_a_swap_is_not_this_accounts(self):
-        """A pane still on the account that was left can rewrite the shared
-        reason just after the swap. It is ignored until the first turn on the
-        account, and read from the next reading on."""
-        accounts.mark_first_reading_due(self.runtime().paths, "uuid-work")
-        self.login_with("org_spend_cap_reached")
-
-        self.run_statusline(used=50)
-
-        self.assertNotIn("extra_usage", self.stored("uuid-work"))
-        self.assertFalse(accounts.first_reading_due(self.runtime().paths, "uuid-work"))
-
-        self.run_statusline(used=51)
-
-        self.assertEqual(self.stored("uuid-work")["extra_usage"]["reason"], "org_spend_cap_reached")
 
     def test_a_capped_account_does_not_move_to_a_signed_out_one(self):
         """The fallback's target gets the same check as any other: with its
@@ -5335,8 +5657,8 @@ class ExtraUsageStatuslineTest(EnrolledPairFixture):
         self.run_statusline()
 
         self.assertEqual(self.rotations, [])
-        with open(os.path.join(self.state_dir, "grazr.log")) as handle:
-            self.assertIn("Skipped personal", handle.read())
+        self.assertIn("Skipped personal", self.logged())
+
 
 if __name__ == "__main__":
     unittest.main()

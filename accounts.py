@@ -4,6 +4,8 @@ Nothing here is Claude's. An entry holds an identity from a Claude login, but
 the file, its name and the parked snapshot are grazr's own.
 """
 
+import contextlib
+import fcntl
 import json
 import os
 import uuid
@@ -95,42 +97,120 @@ def record_snapshot(paths, identifier, snapshot):
     write(paths, identifier, account)
 
 
-def record_extra_usage(paths, identifier, reason, now):
-    """Keep the last extra-usage refusal seen on this account, or forget it once
-    a reading shows none. The first sighting's time is kept while the reason
-    stands, since that is when the cap ran out."""
+# Extra-usage marks live in a small file of their own, not in the account
+# files, so recording one cannot overwrite a snapshot or a marker that a swap
+# saved at the same moment. Times are epoch seconds, kept as seen.
+EXTRA_USAGE_FILE = ".extra-usage.json"
+
+# A refusal cached just after a swap may be the outgoing pane's. Reasons for the
+# account a swap is installing are ignored for this long.
+ARRIVAL_GUARD_SECONDS = 300
+
+# A mark dated this far ahead of the clock is not believed.
+CLOCK_SKEW_SECONDS = 60
+
+
+@contextlib.contextmanager
+def _extra_usage_lock(paths):
+    handle = open(os.path.join(paths.accounts_dir, ".extra-usage.lock"), "a")
     try:
-        account = read(paths, identifier)
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+    finally:
+        handle.close()
+
+
+def _read_extra_usage(paths):
+    """The marks file as a well-formed dict, whatever is on disk."""
+    try:
+        with open(os.path.join(paths.accounts_dir, EXTRA_USAGE_FILE)) as handle:
+            stored = json.load(handle)
     except (OSError, ValueError):
-        return
-    previous = account.get("extra_usage") if isinstance(account.get("extra_usage"), dict) else None
-    if reason is None:
-        if previous is None:
-            return
-        account.pop("extra_usage", None)
-    elif previous and previous.get("reason") == reason:
-        return
-    else:
-        account["extra_usage"] = {"reason": reason, "seen_at": now.isoformat()}
-    write(paths, identifier, account)
+        stored = None
+    stored = stored if isinstance(stored, dict) else {}
+    marks = stored.get("marks") if isinstance(stored.get("marks"), dict) else {}
+    arriving = stored.get("arriving") if isinstance(stored.get("arriving"), dict) else None
+    return {"marks": marks, "arriving": arriving}
 
 
-def extra_usage_marks(paths, enrolled):
-    """(id, organisation, reason, seen_at) for each enrolled account."""
+def _seconds(value, now):
+    """A time in the past, or one within the clock skew of now; None otherwise."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or value != value:
+        return None
+    return value if 0 < value <= now + CLOCK_SKEW_SECONDS else None
+
+
+def _update_extra_usage(paths, change):
+    with _extra_usage_lock(paths):
+        stored = _read_extra_usage(paths)
+        change(stored)
+        atomic.write(os.path.join(paths.accounts_dir, EXTRA_USAGE_FILE), json.dumps(stored))
+
+
+def mark_arriving(paths, identifier, now):
+    """Before a swap commits the identity: reasons for this account are not
+    read for a few minutes."""
+    _update_extra_usage(paths, lambda stored: stored.update(
+        arriving={"account": identifier, "at": now.timestamp()}
+    ))
+
+
+def record_extra_usage(paths, identifier, present, reason, now):
+    """What the cached reason says about this account's extra usage. A
+    recognised cap sets the mark, and sets it again once the stored one has
+    lapsed; a reason that is present and empty clears it; anything else,
+    `fetch_error` included, changes nothing."""
+    seconds = now.timestamp()
+
+    def change(stored):
+        guard = stored["arriving"]
+        if guard and guard.get("account") == identifier:
+            began = _seconds(guard.get("at"), seconds)
+            if began is not None and seconds - began < ARRIVAL_GUARD_SECONDS:
+                return
+        marks = stored["marks"]
+        if reason in core.MEMBER_CAP_REASONS or reason in core.ORG_CAP_REASONS:
+            held = marks.get(identifier)
+            if (
+                isinstance(held, dict)
+                and held.get("reason") == reason
+                and _mark_live(held, now) is not None
+            ):
+                return
+            marks[identifier] = {"reason": reason, "at": seconds}
+        elif reason is None or reason == "":
+            marks.pop(identifier, None)
+
+    if present:
+        _update_extra_usage(paths, change)
+
+
+def _mark_live(mark, now):
+    """The time a mark began, if it is one to believe and has not lapsed."""
+    began = _seconds(mark.get("at"), now.timestamp()) if isinstance(mark, dict) else None
+    if began is None:
+        return None
+    try:
+        started = datetime.fromtimestamp(began, timezone.utc)
+        return started if now < core.cap_expires(started) else None
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def extra_usage_marks(paths, enrolled, now):
+    """(id, organisation, reason, began) for each enrolled account, with no
+    reason for one whose mark is missing, malformed, from the future or lapsed."""
+    stored = _read_extra_usage(paths)["marks"]
     marks = []
     for entry in enrolled:
+        mark = stored.get(entry.id)
+        began = _mark_live(mark, now)
+        reason = mark["reason"] if began and isinstance(mark.get("reason"), str) else None
         try:
-            stored = read(paths, entry.id)
-        except (OSError, ValueError):
-            continue
-        mark = stored.get("extra_usage") if isinstance(stored.get("extra_usage"), dict) else {}
-        organisation = (stored.get("oauthAccount") or {}).get("organizationUuid")
-        try:
-            seen_at = parse_time(mark.get("seen_at"))
-        except ValueError:
-            seen_at = None
-        reason = mark.get("reason") if isinstance(mark.get("reason"), str) else None
-        marks.append((entry.id, organisation, reason, seen_at))
+            organisation = (read(paths, entry.id).get("oauthAccount") or {}).get("organizationUuid")
+        except (OSError, ValueError, AttributeError):
+            organisation = None
+        marks.append((entry.id, organisation, reason, began if reason else None))
     return marks
 
 
