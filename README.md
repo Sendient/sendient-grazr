@@ -361,6 +361,23 @@ because repainting one can jump it to the bottom.
   does show a limit, press `Esc` and send again, and it goes out on the new
   account.
 
+## Accounts whose login is gone
+
+*grazr* will not move you onto an account whose parked login is already no
+use: one with neither an access token nor a refresh token, or whose refresh
+token's own expiry has passed. It passes over that account, says why in
+`grazr.log` ("Skipped work: ... log it in again with `enrol`"), and picks the
+next one. If every candidate is passed over it stays where it is and says so.
+`swap <name>` to such an account is refused with the same reason. A login that
+carries no refresh expiry at all, as one saved by an older Claude may, is not
+skipped.
+
+A leaving account whose live login is signed out does not overwrite the saved
+copy of it, if that copy still works.
+
+This cannot catch a login revoked on the server: it still looks valid on disk,
+and only Claude finds out when it tries to use it.
+
 ## Policy
 
 *grazr* rotates between subscriptions that all belong to the person running it.
