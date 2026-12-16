@@ -776,11 +776,16 @@ def decide(runtime=None):
     return 0
 
 
-def _unusable_reason(store, identifier):
+def _unusable_reason(store, identifier, lenient=False):
     """Why this account's saved login cannot be installed, or None. A missing
-    one is no use either; an unreadable keychain still raises."""
+    one is no use either; an unreadable keychain still raises. `lenient` is for
+    the account an interrupted swap was moving to: finishing it only writes the
+    identity, so a dead login is no reason, but a missing one still is, since
+    another account's swap finishes it just as well."""
     blob = store.read_parked(identifier)
-    return "its saved login is missing" if blob is None else claude.unusable_login(blob)
+    if blob is None:
+        return "its saved login is missing"
+    return None if lenient else claude.unusable_login(blob)
 
 
 def _without_unusable(store, candidates, choose, finishing=None):
@@ -797,7 +802,7 @@ def _without_unusable(store, candidates, choose, finishing=None):
         if target is None:
             return decision, skipped
         # An interrupted swap to this account only needs its identity written.
-        reason = None if target == finishing else _unusable_reason(store, target)
+        reason = _unusable_reason(store, target, lenient=target == finishing)
         if reason is None:
             return decision, skipped
         skipped.append((target, reason))
@@ -1031,9 +1036,8 @@ def swap(runtime=None, target=None):
                 return _refuse_swap("Already on %s" % _name_of(enrolled, active))
             chosen = next(entry for entry in enrolled if entry.id == next_id)
             try:
-                reason = (
-                    None if chosen.id == claude.pending_swap_target(paths, active)
-                    else _unusable_reason(store, chosen.id)
+                reason = _unusable_reason(
+                    store, chosen.id, lenient=chosen.id == claude.pending_swap_target(paths, active)
                 )
             except RuntimeError as refusal:
                 return _refuse_swap(str(refusal))

@@ -264,7 +264,7 @@ def rotate(paths, store, active_id, next_id, snapshot):
             parking = _parkable(leaving)
             # The marker goes first, so a retry can tell how far this got.
             keeping = _would_lose_a_working_login(store, active_id, parking)
-            _write_swap_marker(paths, active_id, next_id, parking, keeping)
+            _write_swap_marker(paths, active_id, next_id, parking, keeping, arriving)
             if keeping:
                 kept = ". The live login was signed out, so the saved copy of the account it left was kept"
             else:
@@ -419,12 +419,17 @@ def _arrival_note(blob):
     if expires_at is not None and expires_at <= time.time() * 1000:
         notes.append("Its token had expired while parked, so Claude has to refresh it")
     if refresh_expires_at is not None:
-        notes.append(
-            "The refresh behind it runs to %s"
-            % datetime.fromtimestamp(refresh_expires_at / 1000, timezone.utc)
-            .astimezone()
-            .strftime("%Y-%m-%d %H:%M")
-        )
+        try:
+            runs_to = (
+                datetime.fromtimestamp(refresh_expires_at / 1000, timezone.utc)
+                .astimezone()
+                .strftime("%Y-%m-%d %H:%M")
+            )
+        except (OverflowError, OSError, ValueError):
+            # The swap has landed; a time no date holds is not worth failing over.
+            runs_to = None
+        if runs_to:
+            notes.append("The refresh behind it runs to %s" % runs_to)
     return ". " + ". ".join(notes) if notes else None
 
 
@@ -593,11 +598,20 @@ def _pending_swap(paths, store, active_id, live):
     arrived = store.read_parked(pending["next"])
     if arrived is not None and _same_login(live, arrived):
         return pending
+    # The expiry noted when the swap began outlasts a saved copy that was
+    # enrolled again or removed since.
+    noted = pending.get("arrives")
+    live_expiry = _refresh_expiry(live)
+    if isinstance(noted, (int, float)) and live_expiry is not None:
+        if abs(live_expiry - noted) <= REFRESH_EXPIRY_TOLERANCE_MS:
+            return pending
     if pending.get("kept"):
         # A kept copy was never replaced, so it cannot show whether anything
         # moved. The refresh expiry tells a refreshed arrival from a new
         # sign-in to the outgoing account.
         same = _same_refresh(live, arrived) if arrived is not None else None
+        if isinstance(noted, (int, float)) and live_expiry is not None:
+            same = False
         if same is True:
             return pending
         if same is False:
@@ -620,11 +634,16 @@ def _pending_swap(paths, store, active_id, live):
     )
 
 
-def _write_swap_marker(paths, active_id, next_id, leaving, kept=False):
-    """`kept` says the saved copy of the outgoing account was left alone."""
+def _write_swap_marker(paths, active_id, next_id, leaving, kept=False, arriving=None):
+    """`kept` says the saved copy of the outgoing account was left alone.
+    `arrives` is the refresh expiry of the login being installed, so a retry
+    can recognise it even if the saved copy has been replaced or removed since."""
     marker = {"active": active_id, "next": next_id, "leaving": _digest(leaving)}
     if kept:
         marker["kept"] = True
+    arrives = _refresh_expiry(arriving) if arriving is not None else None
+    if arrives is not None:
+        marker["arrives"] = arrives
     atomic.write(os.path.join(paths.accounts_dir, SWAP_MARKER), json.dumps(marker))
 
 
