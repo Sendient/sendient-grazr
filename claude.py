@@ -229,13 +229,6 @@ def rotate(paths, store, active_id, next_id, snapshot):
     arriving = store.read_parked(next_id)
     if arriving is None:
         raise RuntimeError("No parked credential for %s. Enrol it again" % next_id)
-    # The automatic routes skip such an account before they get here. This is
-    # for a swap named by hand, and for any route that forgot.
-    dead = unusable_login(arriving)
-    if dead:
-        raise RuntimeError(
-            "The stored login for %s is no use: %s. Log it in again with enrol" % (next_id, dead)
-        )
     identity = accounts.read(paths, next_id)["oauthAccount"]
 
     # Both locks before the first write. The identity write comes last, but its
@@ -256,6 +249,15 @@ def rotate(paths, store, active_id, next_id, snapshot):
         pending = _pending_swap(paths, store, active_id, leaving)
         kept = None
         if pending is None:
+            # The automatic routes skip such an account before they get here.
+            # This is for a swap named by hand, and for any route that forgot.
+            # Only a fresh swap: finishing one that was interrupted just writes
+            # the identity, and must stay possible.
+            dead = unusable_login(arriving)
+            if dead:
+                raise RuntimeError(
+                    "The stored login for %s is no use: %s. Log it in again with enrol" % (next_id, dead)
+                )
             parking = _parkable(leaving)
             # The marker goes first, so a retry can tell how far this got.
             keeping = _would_lose_a_working_login(store, active_id, parking)
@@ -307,10 +309,42 @@ def unusable_login(blob):
         return "its stored login has no tokens"
     refresh_expires_at = _epoch_milliseconds(oauth.get("refreshTokenExpiresAt"))
     if refresh_expires_at is not None and refresh_expires_at <= time.time() * 1000:
-        return "its refresh lapsed on %s" % (
-            datetime.fromtimestamp(refresh_expires_at / 1000, timezone.utc).strftime("%Y-%m-%d")
-        )
+        try:
+            when = datetime.fromtimestamp(refresh_expires_at / 1000, timezone.utc).strftime("%Y-%m-%d")
+        except (OverflowError, OSError, ValueError):
+            # A value no date holds is a login grazr cannot read, not a dead one.
+            return None
+        return "its refresh lapsed on %s" % when
     return None
+
+
+# Copies of one login share `refreshTokenExpiresAt` across a refresh, to within
+# a few milliseconds (measured on real renewals). Two logins made by hand are
+# seconds to minutes apart at the least, so a second tells them apart with a
+# wide margin on both sides.
+REFRESH_EXPIRY_TOLERANCE_MS = 1000
+
+
+def _same_refresh(one, other):
+    """Whether two credentials are copies of one login by their refresh expiry:
+    True or False, or None when either carries none."""
+    first, second = _refresh_expiry(one), _refresh_expiry(other)
+    if first is None or second is None:
+        return None
+    return abs(first - second) <= REFRESH_EXPIRY_TOLERANCE_MS
+
+
+def _refresh_expiry(blob):
+    try:
+        return _epoch_milliseconds(json.loads(blob)["claudeAiOauth"].get("refreshTokenExpiresAt"))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def pending_swap_target(paths, active_id):
+    """The account an interrupted swap from `active_id` was moving to, or None."""
+    pending = _read_swap_marker(paths)
+    return pending["next"] if pending and pending["active"] == active_id else None
 
 
 def _would_lose_a_working_login(store, account_id, live):
@@ -513,11 +547,23 @@ def _pending_swap(paths, store, active_id, live):
     arrived = store.read_parked(pending["next"])
     if arrived is not None and _same_login(live, arrived):
         return pending
+    if pending.get("kept"):
+        # A kept copy was never replaced, so it cannot show whether anything
+        # moved. The refresh expiry tells a refreshed arrival from a new
+        # sign-in to the outgoing account.
+        same = _same_refresh(live, arrived) if arrived is not None else None
+        if same is True:
+            return pending
+        if same is False:
+            _clear_swap_marker(paths)
+            return None
+        raise RuntimeError(
+            "A swap from %s to %s was interrupted and the live credential cannot be "
+            "told from either account, so grazr leaves it alone. Log in again with "
+            "`claude auth login`" % (active_id, pending["next"])
+        )
     parked = store.read_parked(active_id)
-    # A kept copy was never replaced, so it cannot show whether anything moved.
-    # Claude may have refreshed the arriving token since, so the live login is
-    # not the outgoing one and must not be parked over it.
-    if not pending.get("kept") and (parked is None or _digest(parked) != pending["leaving"]):
+    if parked is None or _digest(parked) != pending["leaving"]:
         # Nothing was parked, so nothing moved. Claude refreshed the outgoing token.
         _clear_swap_marker(paths)
         return None

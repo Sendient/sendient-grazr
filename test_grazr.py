@@ -1298,13 +1298,18 @@ class RotateTest(unittest.TestCase):
 
         self.assertEqual(json.loads(self.store.parked["uuid-work"])["claudeAiOauth"]["accessToken"], "fresh")
 
+    WORK_EXPIRY = 2_500_000_000_000
+    PERSONAL_EXPIRY = 2_500_500_000_000
+    KEPT_WORK_EXPIRY = 2_500_000_000_000
+    KEPT_PERSONAL_EXPIRY = 2_500_500_000_000
+
     def kept_copy_swap(self, die_at):
         """A signed-out work whose saved copy is good, swapped to personal and
         interrupted at `die_at`."""
         self.store.live = SIGNED_OUT
-        self.good = _login(access="work-good")
+        self.good = _login(access="work-good", refresh_at=self.KEPT_WORK_EXPIRY)
         self.store.parked["uuid-work"] = self.good
-        self.store.parked["uuid-personal"] = _login(access="personal")
+        self.store.parked["uuid-personal"] = _login(access="personal", refresh_at=self.KEPT_PERSONAL_EXPIRY)
         if die_at == "before_write_live":
             with mock.patch.object(self.store, "write_live", side_effect=OSError("killed")):
                 with self.assertRaises(OSError):
@@ -1331,25 +1336,56 @@ class RotateTest(unittest.TestCase):
         with open(self.config_path) as handle:
             self.assertEqual(json.load(handle)["oauthAccount"]["accountUuid"], "uuid-personal")
 
-    def test_a_kept_copy_survives_when_the_arrived_token_was_refreshed_before_the_retry(self):
-        """The live login now matches neither account, so the retry is
-        refused, as it was before a copy could be kept."""
+    def test_a_refreshed_arrival_resumes_and_leaves_the_kept_copy_alone(self):
+        """The swap did land and Claude refreshed the token before the retry.
+        The refresh expiry tells it is still the arriving login."""
         self.kept_copy_swap("after_write_live")
-        self.store.live = _login(access="personal-refreshed")
+        self.store.live = _login(access="personal-refreshed", refresh_at=self.KEPT_PERSONAL_EXPIRY + 5)
 
-        with self.assertRaises(RuntimeError):
-            self.run_rotate()
+        self.run_rotate()
 
         self.assertEqual(self.store.parked["uuid-work"], self.good)
+        self.assertEqual(json.loads(self.store.live)["claudeAiOauth"]["accessToken"], "personal-refreshed")
+        with open(self.config_path) as handle:
+            self.assertEqual(json.load(handle)["oauthAccount"]["accountUuid"], "uuid-personal")
 
-    def test_a_kept_copy_survives_a_change_of_live_login_before_the_credential_moved(self):
+    def test_signing_in_again_after_an_interruption_does_not_strand_every_later_swap(self):
+        """Interrupted before the credential moved, then the person signs work
+        in afresh. That login is work's own, so the next swap parks it and goes."""
         self.kept_copy_swap("before_write_live")
-        self.store.live = _login(access="something-else")
+        signed_in_again = _login(access="work-new", refresh_at=self.KEPT_WORK_EXPIRY + 900_000_000)
+        self.store.live = signed_in_again
+
+        self.run_rotate()
+
+        self.assertEqual(self.store.parked["uuid-work"], signed_in_again)
+        self.assertEqual(json.loads(self.store.live)["claudeAiOauth"]["accessToken"], "personal")
+        self.assertFalse(os.path.exists(os.path.join(self.accounts_dir, claude.SWAP_MARKER)))
+
+    def test_a_live_login_that_cannot_be_told_apart_is_refused(self):
+        """Without a refresh expiry on both sides there is no telling a refresh
+        of the arrival from a new sign-in, so nothing is parked."""
+        self.kept_copy_swap("after_write_live")
+        self.store.live = _login(access="who-knows", refresh_expires_in_days=None)
 
         with self.assertRaises(RuntimeError):
             self.run_rotate()
 
         self.assertEqual(self.store.parked["uuid-work"], self.good)
+
+    def test_finishing_an_interrupted_swap_is_not_blocked_by_a_lapsed_arrival(self):
+        """The credential moved, then the arriving refresh lapsed while the
+        identity was still unwritten. Finishing it must stay possible."""
+        self.store.live = _login(access="work", refresh_at=self.WORK_EXPIRY)
+        self.store.parked["uuid-personal"] = _login(access="personal", refresh_at=self.PERSONAL_EXPIRY)
+        self.run_rotate_interrupted_after_the_credential_moved()
+        lapsed = _login(access="personal", refresh_expires_in_days=-1)
+        self.store.parked["uuid-personal"] = self.store.live = lapsed
+
+        self.run_rotate()
+
+        with open(self.config_path) as handle:
+            self.assertEqual(json.load(handle)["oauthAccount"]["accountUuid"], "uuid-personal")
 
     def test_a_marker_from_before_copies_were_kept_still_resumes(self):
         """Markers written by 0.6.0 carry no such key."""
@@ -1439,7 +1475,8 @@ class RotateTest(unittest.TestCase):
 
         note = claude.rotate(self.paths, self.store, "uuid-work", "uuid-personal", None)
 
-        self.assertIn("2099-10-03", note)
+        shown = datetime(2099, 10, 3, 12, tzinfo=timezone.utc).astimezone().strftime("%Y-%m-%d")
+        self.assertIn(shown, note)
 
     def test_a_credential_that_names_no_refresh_expiry_still_swaps(self):
         """Older parked credentials carry no such field, and a swap refused
@@ -2739,7 +2776,7 @@ class EnrolledPairFixture(unittest.TestCase):
             with open(os.path.join(self.state_dir, "accounts", identifier + ".json"), "w") as f:
                 json.dump({"name": name, "oauthAccount": {"accountUuid": identifier}}, f)
         self.write_config('ACCOUNTS="work personal"\n')
-        self.parked = {}
+        self.parked = {"uuid-work": _login(), "uuid-personal": _login()}
         self.rotations = []
         self.refusal = None
         self.notices = []
@@ -2966,6 +3003,7 @@ class SwapTest(EnrolledPairFixture):
         """A third account, enrolled but left out of ACCOUNTS."""
         with open(os.path.join(self.state_dir, "accounts", "uuid-spare.json"), "w") as f:
             json.dump({"name": "spare", "oauthAccount": {"accountUuid": "uuid-spare"}}, f)
+        self.parked["uuid-spare"] = _login()
 
     def swap_to(self, target):
         return self.invoke(lambda runtime: grazr.swap(runtime, target=target))
@@ -4238,14 +4276,16 @@ class FitnessTest(unittest.TestCase):
             self.assertNotIn(', "w")', source.read())
 
 
-def _login(access="a-token", refresh="r-token", refresh_expires_in_days=30, **extra):
+def _login(access="a-token", refresh="r-token", refresh_expires_in_days=30, refresh_at=None, **extra):
     """A stored credential as Claude writes it. Times are epoch milliseconds."""
     oauth = dict(extra)
     if access:
         oauth["accessToken"] = access
     if refresh:
         oauth["refreshToken"] = refresh
-    if refresh_expires_in_days is not None:
+    if refresh_at is not None:
+        oauth["refreshTokenExpiresAt"] = refresh_at
+    elif refresh_expires_in_days is not None:
         oauth["refreshTokenExpiresAt"] = (time.time() + refresh_expires_in_days * 86400) * 1000
     return json.dumps({"claudeAiOauth": oauth})
 
@@ -4287,6 +4327,12 @@ class UnusableLoginTest(unittest.TestCase):
             None, "PARKED-PERSONAL", "[]", '"text"', json.dumps({"claudeAiOauth": "x"})
         ):
             with self.subTest(blob=blob):
+                self.assertIsNone(claude.unusable_login(blob))
+
+    def test_an_expiry_out_of_the_date_range_is_not_judged(self):
+        for value in (-1e100, float("-inf"), 1e100):
+            with self.subTest(value=value):
+                blob = json.dumps({"claudeAiOauth": {"accessToken": "a", "refreshTokenExpiresAt": value}})
                 self.assertIsNone(claude.unusable_login(blob))
 
     def test_a_reason_never_carries_token_text(self):
@@ -4472,6 +4518,81 @@ class SkipDeadLoginTest(EnrolledPairFixture):
         self.run_statusline(self.spent_window(used=99))
 
         self.assertEqual(len(self.notices), 1)
+        self.assertIn("Skipped personal", self.logged())
+
+    def test_a_missing_saved_login_is_skipped_so_the_next_account_is_used(self):
+        self.add_third()
+        del self.parked["uuid-personal"]
+        self.parked["uuid-third"] = _login()
+
+        self.run_statusline(self.spent_window())
+
+        self.assertEqual(self.rotations[0][2:4], ("uuid-work", "uuid-third"))
+        self.assertIn("Skipped personal: its saved login is missing", self.logged())
+
+    def test_a_named_swap_to_a_missing_saved_login_is_refused(self):
+        del self.parked["uuid-personal"]
+
+        code, printed = self.invoke(lambda runtime: grazr.swap(runtime, "personal"))
+
+        self.assertEqual((code, self.rotations), (1, []))
+        self.assertIn("saved login is missing", printed)
+
+    def pending_swap_to(self, identifier):
+        with open(os.path.join(self.state_dir, "accounts", claude.SWAP_MARKER), "w") as handle:
+            json.dump({"active": "uuid-work", "next": identifier, "leaving": "x"}, handle)
+
+    def test_an_interrupted_swap_to_a_lapsed_account_is_still_finished(self):
+        """Finishing it only writes the identity, so a dead login is no reason
+        to leave the live credential paired with the wrong one."""
+        self.pending_swap_to("uuid-personal")
+
+        self.run_statusline(self.spent_window())
+
+        self.assertEqual(self.rotations[0][2:4], ("uuid-work", "uuid-personal"))
+
+    def test_a_named_swap_finishes_the_interrupted_one_whatever_the_login(self):
+        self.pending_swap_to("uuid-personal")
+
+        code, _ = self.invoke(lambda runtime: grazr.swap(runtime, "personal"))
+
+        self.assertEqual((code, len(self.rotations)), (0, 1))
+
+    def test_the_wait_quoted_is_not_a_signed_out_accounts_reset(self):
+        """Its window reopening would not bring its login back."""
+        self.add_third()
+        soon = datetime.now(timezone.utc) + timedelta(hours=1)
+        later = datetime.now(timezone.utc) + timedelta(hours=4)
+        self.write_account_snapshot("uuid-personal", remaining=14, resets_at=soon.replace(second=0, microsecond=0))
+        self.write_account_snapshot("uuid-third", remaining=0, resets_at=later.replace(second=0, microsecond=0))
+        self.parked["uuid-third"] = _login()
+
+        self.run_statusline(self.spent_window(used=99))
+
+        self.assertEqual(len(self.notices), 1)
+        self.assertNotIn(clock(soon.replace(second=0, microsecond=0)), self.notices[0][1])
+
+    def test_a_skip_that_ends_in_the_exhausted_notice_is_not_logged_twice(self):
+        self.add_third()
+        self.write_account_snapshot("uuid-personal", remaining=14)
+        self.write_account_snapshot(
+            "uuid-third", remaining=0, resets_at=datetime.now(timezone.utc) + timedelta(hours=4)
+        )
+        self.parked["uuid-third"] = _login()
+        for _ in range(3):
+            self.run_statusline(self.spent_window(used=99))
+
+        self.assertEqual(self.logged().count("Skipped personal"), 1)
+
+    def test_a_refused_swap_key_keeps_the_skip_reason(self):
+        self.add_third()
+        self.parked["uuid-third"] = _login()
+        self.refusal = "Claude is writing its config, so grazr is not swapping now"
+
+        code, printed = self.invoke(grazr.swap)
+
+        self.assertEqual(code, 1)
+        self.assertIn("Skipped personal", printed)
         self.assertIn("Skipped personal", self.logged())
 
     def test_swapping_to_a_signed_out_account_by_name_is_refused(self):
