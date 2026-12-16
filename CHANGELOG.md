@@ -4,20 +4,29 @@ Notable changes to *grazr*, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the versions
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.6.1-sendient.1 - 2026-12-16
+
+The first release of the Sendient fork, on top of upstream 0.6.0. The version
+carries a suffix so it cannot collide with a later upstream 0.6.1.
 
 ### Fixed
 
-- grazr no longer swaps to an account whose parked login is already no use: no
-  Claude login, access or refresh token, or a refresh token whose expiry has passed. It
-  skips that account and says why, on every route that picks one, and
+- grazr no longer swaps to an account whose saved login is missing or visibly
+  dead: no Claude login, no access or refresh token, or a refresh expiry that
+  has passed. It skips that account, says why, and tries the next one.
   `swap <name>` refuses it. A login revoked on the server still looks valid on
   disk and is not caught. Upstream issue 16.
-- A swap refuses when the live login is a copy of another enrolled account's
-  and not of the one `~/.claude.json` names, instead of parking it in the wrong
-  slot. Upstream issue 17.
-- A live login that is signed out is no longer parked over the saved copy of
-  that account while the saved copy still works.
+- A signed-out live login is no longer saved over a saved copy that still
+  works.
+- A swap that was interrupted is recognised in more cases, such as after a
+  token refresh or a new sign-in. When the live login cannot be matched to
+  either account, grazr leaves it alone and says so.
+- A swap refuses when the live login is a copy of a different enrolled
+  account's than the one `~/.claude.json` names. It matches an exact copy, or a
+  refresh expiry within one second. With no match, or a tie, it swaps as
+  before. Upstream issue 17.
+- A swap refuses, before it writes anything, when the signed-in account changes
+  while grazr prepares it.
 
 ## 0.6.0 - 2026-11-04
 
