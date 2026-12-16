@@ -30,7 +30,9 @@ carries a suffix so it cannot collide with a later upstream 0.6.1.
   works.
 - A swap that was interrupted is recognised in more cases, such as after a
   token refresh or a new sign-in. When the live login cannot be matched to
-  either account, grazr leaves it alone and says so.
+  either account, grazr leaves it alone and says so. The exception is an
+  outgoing login that was never saved and that Claude then refreshed: grazr
+  clears the marker and starts a fresh swap.
 - A swap refuses when the live login is a copy of a different enrolled
   account's than the one `~/.claude.json` names. It matches an exact copy, or a
   refresh expiry within one second. With no match, or a tie, it swaps as
