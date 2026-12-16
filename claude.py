@@ -247,11 +247,25 @@ def rotate(paths, store, active_id, next_id, snapshot):
             raise RuntimeError("There is no live credential to park, so grazr is not swapping")
         renew()
         pending = _pending_swap(paths, store, active_id, leaving)
+        kept = None
         if pending is None:
+            # The automatic routes skip such an account before they get here.
+            # This is for a swap named by hand, and for any route that forgot.
+            # Only a fresh swap: finishing one that was interrupted just writes
+            # the identity, and must stay possible.
+            dead = unusable_login(arriving)
+            if dead:
+                raise RuntimeError(
+                    "The stored login for %s is no use: %s. Log it in again with enrol" % (next_id, dead)
+                )
             parking = _parkable(leaving)
             # The marker goes first, so a retry can tell how far this got.
-            _write_swap_marker(paths, active_id, next_id, parking)
-            store.write_parked(active_id, parking)
+            keeping = _would_lose_a_working_login(store, active_id, parking)
+            _write_swap_marker(paths, active_id, next_id, parking, keeping)
+            if keeping:
+                kept = ". The live login was signed out, so the saved copy of the account it left was kept"
+            else:
+                store.write_parked(active_id, parking)
             renew()
             store.write_live(_carry_shared_keys(arriving, leaving))
             renew()
@@ -267,7 +281,79 @@ def rotate(paths, store, active_id, next_id, snapshot):
         _clear_swap_marker(paths)
 
     accounts.record_snapshot(paths, active_id, snapshot)
-    return _arrival_note(arriving)
+    return (kept or "") + (_arrival_note(arriving) or "") or None
+
+
+def unusable_login(blob):
+    """Why a stored credential can never sign in again, or None. Only positive
+    evidence counts: no Claude login or token of either kind, or a refresh token whose own
+    expiry has passed. A credential that cannot be read, or that names no
+    refresh expiry (older Claude versions do not write one), is left for
+    Claude to judge, since skipping an account that works is the worse error.
+    A login revoked on the server still looks valid here.
+    """
+    try:
+        parsed = json.loads(blob)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    # Signing out can leave the MCP logins and nothing else, so an object that
+    # holds no Claude login is positive evidence too.
+    oauth = parsed.get("claudeAiOauth")
+    if oauth is None:
+        return "its stored login has no tokens"
+    if not isinstance(oauth, dict):
+        return None
+    if not oauth.get("accessToken") and not oauth.get("refreshToken"):
+        return "its stored login has no tokens"
+    refresh_expires_at = _epoch_milliseconds(oauth.get("refreshTokenExpiresAt"))
+    if refresh_expires_at is not None and refresh_expires_at <= time.time() * 1000:
+        try:
+            when = datetime.fromtimestamp(refresh_expires_at / 1000, timezone.utc).strftime("%Y-%m-%d")
+        except (OverflowError, OSError, ValueError):
+            # A value no date holds is a login grazr cannot read, not a dead one.
+            return None
+        return "its refresh lapsed on %s" % when
+    return None
+
+
+# Copies of one login share `refreshTokenExpiresAt` across a refresh, to within
+# a few milliseconds (measured on real renewals). Two logins made by hand are
+# seconds to minutes apart at the least, so a second tells them apart with a
+# wide margin on both sides.
+REFRESH_EXPIRY_TOLERANCE_MS = 1000
+
+
+def _same_refresh(one, other):
+    """Whether two credentials are copies of one login by their refresh expiry:
+    True or False, or None when either carries none."""
+    first, second = _refresh_expiry(one), _refresh_expiry(other)
+    if first is None or second is None:
+        return None
+    return abs(first - second) <= REFRESH_EXPIRY_TOLERANCE_MS
+
+
+def _refresh_expiry(blob):
+    try:
+        return _epoch_milliseconds(json.loads(blob)["claudeAiOauth"].get("refreshTokenExpiresAt"))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def pending_swap_target(paths, active_id):
+    """The account an interrupted swap from `active_id` was moving to, or None."""
+    pending = _read_swap_marker(paths)
+    return pending["next"] if pending and pending["active"] == active_id else None
+
+
+def _would_lose_a_working_login(store, account_id, live):
+    """A live login that is signed out must not be parked over a saved copy
+    that still works."""
+    if unusable_login(live) is None:
+        return False
+    saved = store.read_parked(account_id)
+    return saved is not None and unusable_login(saved) is None
 
 
 def _arrival_note(blob):
@@ -461,6 +547,21 @@ def _pending_swap(paths, store, active_id, live):
     arrived = store.read_parked(pending["next"])
     if arrived is not None and _same_login(live, arrived):
         return pending
+    if pending.get("kept"):
+        # A kept copy was never replaced, so it cannot show whether anything
+        # moved. The refresh expiry tells a refreshed arrival from a new
+        # sign-in to the outgoing account.
+        same = _same_refresh(live, arrived) if arrived is not None else None
+        if same is True:
+            return pending
+        if same is False:
+            _clear_swap_marker(paths)
+            return None
+        raise RuntimeError(
+            "A swap from %s to %s was interrupted and the live credential cannot be "
+            "told from either account, so grazr leaves it alone. Log in again with "
+            "`claude auth login`" % (active_id, pending["next"])
+        )
     parked = store.read_parked(active_id)
     if parked is None or _digest(parked) != pending["leaving"]:
         # Nothing was parked, so nothing moved. Claude refreshed the outgoing token.
@@ -473,11 +574,12 @@ def _pending_swap(paths, store, active_id, live):
     )
 
 
-def _write_swap_marker(paths, active_id, next_id, leaving):
-    atomic.write(
-        os.path.join(paths.accounts_dir, SWAP_MARKER),
-        json.dumps({"active": active_id, "next": next_id, "leaving": _digest(leaving)}),
-    )
+def _write_swap_marker(paths, active_id, next_id, leaving, kept=False):
+    """`kept` says the saved copy of the outgoing account was left alone."""
+    marker = {"active": active_id, "next": next_id, "leaving": _digest(leaving)}
+    if kept:
+        marker["kept"] = True
+    atomic.write(os.path.join(paths.accounts_dir, SWAP_MARKER), json.dumps(marker))
 
 
 def _read_swap_marker(paths):

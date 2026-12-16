@@ -720,18 +720,38 @@ def decide(runtime=None):
         if limits is None:
             return 0
         enrolled = accounts.load(paths, config.accounts)
-        decision = core.decide(
-            limits, active, enrolled, now, config.thresholds,
-            _per_account(config, enrolled), config.return_margin,
-        )
-        # rotate refuses this too, but a raised error suits the person who just
-        # pressed a key, not every message of every pane.
-        if isinstance(decision, tuple):
-            override = claude.settings_auth_override(paths.config_dir)
-            if override:
-                decision = ("override", override)
+        per_account = _per_account(config, enrolled)
+        skips = []
         try:
-            line = act_on(decision, runtime, active, limits, enrolled, now)
+            decision, skipped = _without_unusable(
+                store, enrolled,
+                lambda candidates: core.decide(
+                    limits, active, candidates, now, config.thresholds, per_account, config.return_margin
+                ),
+                claude.pending_swap_target(paths, active),
+            )
+            skips = [_skip_note(enrolled, identifier, reason) for identifier, reason in skipped]
+            # What an account that was passed over would reopen is no wait.
+            passed_over = {identifier for identifier, _ in skipped}
+            usable = [entry for entry in enrolled if entry.id not in passed_over]
+            if skipped and decision == "unenrolled":
+                # Whatever was left to go to was passed over, so "enrol a second
+                # account" would blame the wrong thing. This is still an account
+                # with nowhere to go, so it earns the same notice.
+                line = "%s. Staying on %s" % ("; ".join(skips), _name_of(enrolled, active))
+                _announce_once(state_dir, line, "grazr: no usable account", line)
+                decision, skips = "stay", []
+            elif skipped and decision == "stay":
+                line = "%s. Staying on %s" % ("; ".join(skips), _name_of(enrolled, active))
+                skips = []
+            else:
+                # rotate refuses this too, but a raised error suits the person
+                # who just pressed a key, not every message of every pane.
+                if isinstance(decision, tuple):
+                    override = claude.settings_auth_override(paths.config_dir)
+                    if override:
+                        decision = ("override", override)
+                line = act_on(decision, runtime, active, limits, usable, now)
         except RuntimeError as refusal:
             # A busy Claude lock. The next message brings the next try.
             line = "Not rotating: %s" % refusal
@@ -742,11 +762,50 @@ def decide(runtime=None):
     moved = _moved(decision, config.dry_run)
     if moved:
         tag_all(_name_of(enrolled, decision[1]))
+    if skips:
+        # One line per decision, so the next message finds it already written
+        # whichever of its parts repeat. A notice that was shown before leaves
+        # only the skip to say, and the line that carried it already has it.
+        if line is None and _logged_last(state_dir, "; ".join(skips), within=True):
+            return 0
+        line = ". ".join(skips + ([line] if line else []))
     # A swap is an event and goes in every time. Everything else stands until
     # something changes, and would repeat on every message of every pane.
     if line and (moved or not _logged_last(state_dir, line)):
         _log(state_dir, now, line)
     return 0
+
+
+def _unusable_reason(store, identifier):
+    """Why this account's saved login cannot be installed, or None. A missing
+    one is no use either; an unreadable keychain still raises."""
+    blob = store.read_parked(identifier)
+    return "its saved login is missing" if blob is None else claude.unusable_login(blob)
+
+
+def _without_unusable(store, candidates, choose, finishing=None):
+    """What `choose(candidates)` decides, with any account it picks dropped
+    and the choice made again while that account's parked login is no use,
+    unless `finishing` names it. A
+    parked credential is read only for the account about to be picked, since
+    each read is a keychain call and most messages pick nobody. Returns the
+    decision and the (id, reason) of each account passed over."""
+    skipped = []
+    while True:
+        decision = choose(candidates)
+        target = decision[1] if isinstance(decision, tuple) and decision[0] == "rotate" else None
+        if target is None:
+            return decision, skipped
+        # An interrupted swap to this account only needs its identity written.
+        reason = None if target == finishing else _unusable_reason(store, target)
+        if reason is None:
+            return decision, skipped
+        skipped.append((target, reason))
+        candidates = [entry for entry in candidates if entry.id != target]
+
+
+def _skip_note(enrolled, identifier, reason, verb="Skipped"):
+    return "%s %s: %s; log it in again with enrol" % (verb, _name_of(enrolled, identifier), reason)
 
 
 def _latest_reading(paths, active):
@@ -819,11 +878,13 @@ def _log(state_dir, now, line):
         handle.write("%s %s\n" % (now.astimezone().strftime("%Y-%m-%d %H:%M:%S"), line))
 
 
-def _logged_last(state_dir, line):
-    """Whether the log already ends with this line, timestamp aside."""
+def _logged_last(state_dir, line, within=False):
+    """Whether the log already ends with this line, timestamp aside, or with a
+    line that holds it."""
     try:
         with open(os.path.join(state_dir, LOG)) as handle:
-            return handle.read().rstrip("\n").rsplit("\n", 1)[-1].endswith(" " + line)
+            last = handle.read().rstrip("\n").rsplit("\n", 1)[-1]
+            return line in last if within else last.endswith(" " + line)
     except OSError:
         return False
 
@@ -958,6 +1019,7 @@ def swap(runtime=None, target=None):
         if active is None:
             return _refuse_swap("Not logged in, nothing to swap from")
         limits = _latest_reading(paths, active)
+        skips = []
         if target is not None:
             enrolled = accounts.load(paths, [])
             next_id = next(
@@ -968,6 +1030,15 @@ def swap(runtime=None, target=None):
             if next_id == active:
                 return _refuse_swap("Already on %s" % _name_of(enrolled, active))
             chosen = next(entry for entry in enrolled if entry.id == next_id)
+            try:
+                reason = (
+                    None if chosen.id == claude.pending_swap_target(paths, active)
+                    else _unusable_reason(store, chosen.id)
+                )
+            except RuntimeError as refusal:
+                return _refuse_swap(str(refusal))
+            if reason:
+                return _refuse_swap(_skip_note(enrolled, chosen.id, reason, "Not swapping to"))
             if core.next_account(
                 active, [chosen], now, config.thresholds, _per_account(config, enrolled)
             ) is None:
@@ -981,9 +1052,23 @@ def swap(runtime=None, target=None):
                 )
         else:
             enrolled = accounts.load(paths, config.accounts)
-            next_id = core.next_account(
-                active, enrolled, now, config.thresholds, _per_account(config, enrolled)
-            )
+            try:
+                chosen, skipped = _without_unusable(
+                    store, enrolled,
+                    lambda candidates: (
+                        "rotate",
+                        core.next_account(
+                            active, candidates, now, config.thresholds, _per_account(config, enrolled)
+                        ),
+                    ),
+                    claude.pending_swap_target(paths, active),
+                )
+            except RuntimeError as refusal:
+                return _refuse_swap(str(refusal))
+            next_id = chosen[1]
+            skips = [_skip_note(enrolled, identifier, reason) for identifier, reason in skipped]
+            if next_id is None and skips:
+                return _refuse_swap("Nothing to swap to. %s" % "; ".join(skips))
         if next_id is None:
             # The account you are on is never a swap target, so its reset says
             # nothing about when this key does something.
@@ -998,12 +1083,15 @@ def swap(runtime=None, target=None):
         try:
             line = act_on(decision, runtime, active, limits, enrolled, now)
         except RuntimeError as refusal:
-            return _refuse_swap(str(refusal))
+            reason = ". ".join(skips + [str(refusal)])
+            if skips and not _logged_last(state_dir, reason):
+                _log(state_dir, now, reason)
+            return _refuse_swap(reason)
         print(line)
 
     if _moved(decision, config.dry_run):
         tag_all(_name_of(enrolled, next_id))
-    _log(state_dir, now, line)
+    _log(state_dir, now, ". ".join(skips + [line]))
     return 0
 
 

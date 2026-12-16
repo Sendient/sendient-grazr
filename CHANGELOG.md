@@ -4,6 +4,18 @@ Notable changes to *grazr*, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the versions
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- grazr no longer swaps to an account whose parked login is already no use: no
+  Claude login, access or refresh token, or a refresh token whose expiry has passed. It
+  skips that account and says why, on every route that picks one, and
+  `swap <name>` refuses it. A login revoked on the server still looks valid on
+  disk and is not caught. Upstream issue 16.
+- A live login that is signed out is no longer parked over the saved copy of
+  that account while the saved copy still works.
+
 ## 0.6.0 - 2026-11-04
 
 ### Added
