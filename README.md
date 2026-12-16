@@ -99,6 +99,11 @@ herdr plugin install Sendient/sendient-grazr
 herdr plugin install wazum/herdr-grazr
 ```
 
+After installing or updating, Herdr puts the plugin in a new folder and does not
+run the startup hook. The status line moves to the new version the next time a
+Claude pane starts or Herdr restarts. To move it at once, run
+`herdr plugin action invoke tag --plugin wazum.grazr`.
+
 Then enrol each account:
 
 ```sh
