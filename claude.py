@@ -247,7 +247,7 @@ def rotate(paths, store, active_id, next_id, snapshot):
             raise RuntimeError("There is no live credential to park, so grazr is not swapping")
         renew()
         pending = _pending_swap(paths, store, active_id, leaving)
-        kept = None
+        kept = unsure = None
         if pending is None:
             # The automatic routes skip such an account before they get here.
             # This is for a swap named by hand, and for any route that forgot.
@@ -258,6 +258,9 @@ def rotate(paths, store, active_id, next_id, snapshot):
                 raise RuntimeError(
                     "The stored login for %s is no use: %s. Log it in again with enrol" % (next_id, dead)
                 )
+            # A resumed swap legitimately holds the arriving login, so only a
+            # fresh one is checked, and before anything is written.
+            unsure = _check_label(paths, store, active_id, leaving)
             parking = _parkable(leaving)
             # The marker goes first, so a retry can tell how far this got.
             keeping = _would_lose_a_working_login(store, active_id, parking)
@@ -281,7 +284,7 @@ def rotate(paths, store, active_id, next_id, snapshot):
         _clear_swap_marker(paths)
 
     accounts.record_snapshot(paths, active_id, snapshot)
-    return (kept or "") + (_arrival_note(arriving) or "") or None
+    return (kept or "") + (unsure or "") + (_arrival_note(arriving) or "") or None
 
 
 def unusable_login(blob):
@@ -332,6 +335,49 @@ def _same_refresh(one, other):
     if first is None or second is None:
         return None
     return abs(first - second) <= REFRESH_EXPIRY_TOLERANCE_MS
+
+
+def _check_label(paths, store, active_id, live):
+    """Refuse when the live login is positively another enrolled account's and
+    not the labelled one's: parking it would put one account's login in
+    another's slot. Returns a note when two accounts match equally and nothing
+    can be told, and None otherwise. A login with nothing to match on, such as
+    a signed-out one, is no evidence either way."""
+    if unusable_login(live) is not None:
+        return None
+    matched = []
+    for entry in accounts.load(paths, []):
+        saved = store.read_parked(entry.id)
+        if saved is not None and _belongs_to(live, saved):
+            matched.append(entry)
+    if any(entry.id == active_id for entry in matched):
+        return None
+    if len(matched) == 1:
+        raise RuntimeError(
+            "The live login matches %s, but %s names %s, so grazr is not swapping: "
+            "parking it would put one account's login in another's slot. Log in "
+            "as the account you mean with `claude auth login`, then enrol it again"
+            % (matched[0].name, paths.config_path, _name_of_account(paths, active_id))
+        )
+    if matched:
+        return ". Could not tell which account the live login is: it matches %s" % ", ".join(
+            entry.name for entry in matched
+        )
+    return None
+
+
+def _name_of_account(paths, identifier):
+    try:
+        return accounts.read(paths, identifier).get("name", identifier)
+    except (OSError, ValueError, AttributeError):
+        return identifier
+
+
+def _belongs_to(live, saved):
+    """Whether `saved` is a copy of the same login as `live`, refreshed or not."""
+    if _same_login(live, saved):
+        return True
+    return _same_refresh(live, saved) is True
 
 
 def _refresh_expiry(blob):

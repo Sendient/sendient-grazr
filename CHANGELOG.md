@@ -13,6 +13,9 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   skips that account and says why, on every route that picks one, and
   `swap <name>` refuses it. A login revoked on the server still looks valid on
   disk and is not caught. Upstream issue 16.
+- A swap refuses when the live login is a copy of another enrolled account's
+  and not of the one `~/.claude.json` names, instead of parking it in the wrong
+  slot. Upstream issue 17.
 - A live login that is signed out is no longer parked over the saved copy of
   that account while the saved copy still works.
 

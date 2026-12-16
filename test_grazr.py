@@ -1406,6 +1406,124 @@ class RotateTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.run_rotate()
 
+
+    def mislabelled(self, live_expiry, live_access="live", personal_expiry=None):
+        """The label says work, but the live login is personal's."""
+        self.store.live = _login(access=live_access, refresh_at=live_expiry)
+        self.store.parked["uuid-work"] = _login(access="work", refresh_at=self.WORK_EXPIRY)
+        self.store.parked["uuid-personal"] = _login(
+            access="personal", refresh_at=personal_expiry or self.PERSONAL_EXPIRY
+        )
+
+    def refused_for_a_mismatch(self):
+        with self.assertRaises(RuntimeError) as refused:
+            self.run_rotate()
+        self.assertEqual(self.store.events, [])
+        return str(refused.exception)
+
+    def test_a_live_login_that_is_another_accounts_is_refused(self):
+        self.mislabelled(self.PERSONAL_EXPIRY, live_access="personal")
+        self.store.parked["uuid-personal"] = self.store.live
+
+        message = self.refused_for_a_mismatch()
+
+        self.assertIn("work", message)
+        self.assertIn("personal", message)
+        self.assertEqual(self.store.parked["uuid-work"], _login(access="work", refresh_at=self.WORK_EXPIRY))
+
+    def test_a_refreshed_login_is_still_known_by_its_refresh_expiry(self):
+        """Claude refreshes the access token, so the live copy stops matching
+        the parked one. The refresh expiry moves by a few milliseconds."""
+        self.mislabelled(self.PERSONAL_EXPIRY + 4, live_access="refreshed")
+
+        self.assertIn("personal", self.refused_for_a_mismatch())
+
+    def test_the_tolerance_is_a_second_each_way(self):
+        for shift, refused in ((1000, True), (-1000, True), (1001, False), (-1001, False)):
+            with self.subTest(shift=shift):
+                self.store.events.clear()
+                self.mislabelled(self.PERSONAL_EXPIRY + shift)
+                if refused:
+                    self.refused_for_a_mismatch()
+                else:
+                    self.run_rotate()
+                    self.assertEqual(self.store.events[0][:2], ("write_parked", "uuid-work"))
+                self.setUp()
+
+    def test_a_live_login_matching_no_account_carries_on(self):
+        self.mislabelled(2_450_000_000_000)
+
+        self.run_rotate()
+
+        self.assertEqual(self.store.events[0][:2], ("write_parked", "uuid-work"))
+
+    def test_a_live_login_with_no_refresh_expiry_carries_on(self):
+        self.store.live = _login(access="live", refresh_expires_in_days=None)
+        self.store.parked["uuid-personal"] = _login(access="personal")
+
+        self.run_rotate()
+
+        self.assertEqual(self.store.events[0][:2], ("write_parked", "uuid-work"))
+
+    def test_the_labelled_accounts_own_refreshed_login_is_fine(self):
+        self.store.live = _login(access="refreshed", refresh_at=self.WORK_EXPIRY + 3)
+        self.store.parked["uuid-work"] = _login(access="work", refresh_at=self.WORK_EXPIRY)
+        self.store.parked["uuid-personal"] = _login(access="personal", refresh_at=self.PERSONAL_EXPIRY)
+
+        self.run_rotate()
+
+        self.assertEqual(self.store.events[0][:2], ("write_parked", "uuid-work"))
+
+    def test_a_live_login_that_two_other_accounts_match_is_not_guessed_at(self):
+        """Carries on as before, and says it could not tell."""
+        self.write_account("uuid-third", {"name": "third", "oauthAccount": {"accountUuid": "uuid-third"}})
+        self.mislabelled(self.PERSONAL_EXPIRY + 2)
+        self.store.parked["uuid-third"] = _login(access="third", refresh_at=self.PERSONAL_EXPIRY - 2)
+
+        note = claude.rotate(self.paths, self.store, "uuid-work", "uuid-personal", None)
+
+        self.assertEqual(self.store.events[0][:2], ("write_parked", "uuid-work"))
+        self.assertIn("personal", note)
+        self.assertIn("third", note)
+
+    def test_two_signed_out_logins_are_not_the_same_login(self):
+        self.store.live = SIGNED_OUT
+        self.store.parked["uuid-personal"] = _login(access="personal")
+        self.write_account("uuid-third", {"name": "third", "oauthAccount": {"accountUuid": "uuid-third"}})
+        self.store.parked["uuid-third"] = SIGNED_OUT
+
+        self.run_rotate()
+
+        self.assertEqual(self.store.events[0][:2], ("write_parked", "uuid-work"))
+
+    def test_a_refusal_never_carries_token_text(self):
+        self.mislabelled(self.PERSONAL_EXPIRY + 1, live_access="SECRET-ACCESS")
+
+        self.assertNotIn("SECRET", self.refused_for_a_mismatch())
+
+    def test_the_resume_of_an_interrupted_swap_is_not_taken_for_a_mismatch(self):
+        """Half way through, the live login legitimately belongs to the
+        account arriving."""
+        self.store.live = _login(access="work", refresh_at=self.WORK_EXPIRY)
+        self.store.parked["uuid-personal"] = _login(access="personal", refresh_at=self.PERSONAL_EXPIRY)
+        with mock.patch.object(claude, "_merge_oauth_account", side_effect=OSError("killed")):
+            with self.assertRaises(OSError):
+                self.run_rotate()
+        self.assertIn("personal", self.store.live)
+
+        self.run_rotate()
+
+        self.assertIn("work", self.store.parked["uuid-work"])
+        with open(self.config_path) as handle:
+            self.assertEqual(json.load(handle)["oauthAccount"]["accountUuid"], "uuid-personal")
+
+    def test_a_mismatch_with_no_marker_is_refused_before_the_marker_is_written(self):
+        self.mislabelled(self.PERSONAL_EXPIRY)
+
+        self.refused_for_a_mismatch()
+
+        self.assertFalse(os.path.exists(os.path.join(self.accounts_dir, claude.SWAP_MARKER)))
+
     def test_it_parks_the_live_blob_before_installing_the_next(self):
         self.run_rotate()
 

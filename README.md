@@ -376,6 +376,14 @@ skipped.
 A leaving account whose live login is signed out does not overwrite the saved
 copy of it, if that copy still works.
 
+Before a swap parks anything, *grazr* checks that the live login is not
+another enrolled account's. If the label in `~/.claude.json` names one account
+and the live login is a copy of another's, it refuses and says which, because
+parking it would put one account's login in the other's slot. Copies of one
+login are told apart by `refreshTokenExpiresAt`, which they share across a
+refresh to within a few milliseconds; a second's difference is allowed. With
+no match, no such field, or two accounts matching equally, it swaps as before.
+
 This cannot catch a login revoked on the server: it still looks valid on disk,
 and only Claude finds out when it tries to use it.
 
