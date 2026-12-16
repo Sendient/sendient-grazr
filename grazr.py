@@ -39,6 +39,8 @@ Config = namedtuple(
 
 Runtime = namedtuple("Runtime", "paths store state_dir config")
 
+MISMATCH_KEY = "mismatch:"
+
 DEFAULT_CONFIG = """\
 # Rotate when a limit group has less than this percent left.
 REMAINING_SESSION=15     # the 5-hour window
@@ -343,6 +345,26 @@ def _announce_once(state_dir, key, title, body):
         notices[key] = _tried(notify(title, body))
         _write_notices(state_dir, notices)
         return True
+
+
+def _announce_mismatch(state_dir, mismatch):
+    """Whether this mismatch is new, which earns a log line. Keyed on the pair of
+    accounts, and cleared once the state is over."""
+    return _announce_once(
+        state_dir, MISMATCH_KEY + "%s:%s" % (mismatch.labelled, mismatch.matched),
+        "grazr: login does not match its label", str(mismatch),
+    )
+
+
+def _clear_mismatch_notices(state_dir):
+    """The state is over, so the same pair mismatching again is news."""
+    with _file_lock(os.path.join(state_dir, "notices.lock"), wait=True) as held:
+        if not held:
+            return
+        notices = _read_notices(state_dir)
+        kept = {key: seen for key, seen in notices.items() if not key.startswith(MISMATCH_KEY)}
+        if kept != notices:
+            _write_notices(state_dir, kept)
 
 
 def _tried(shown):
@@ -752,15 +774,14 @@ def decide(runtime=None):
                     if override:
                         decision = ("override", override)
                 line = act_on(decision, runtime, active, limits, usable, now)
+                if isinstance(decision, tuple) and decision[0] == "rotate" and not config.dry_run:
+                    _clear_mismatch_notices(state_dir)
         except claude.LabelMismatch as refusal:
             # Every automatic swap stops until someone acts, so a log line alone
-            # would be found out by hitting the limit.
-            line = "Not rotating: %s" % refusal
+            # would be found out by hitting the limit. Told and logged once for
+            # as long as it lasts, whatever lines come between.
             decision = "stay"
-            _announce_once(
-                state_dir, "mismatch:%s:%s" % (refusal.labelled, refusal.matched),
-                "grazr: login does not match its label", str(refusal),
-            )
+            line = "Not rotating: %s" % refusal if _announce_mismatch(state_dir, refusal) else None
         except RuntimeError as refusal:
             # A busy Claude lock. The next message brings the next try.
             line = "Not rotating: %s" % refusal
@@ -1095,12 +1116,22 @@ def swap(runtime=None, target=None):
         decision = ("rotate", next_id)
         try:
             line = act_on(decision, runtime, active, limits, enrolled, now)
+        except claude.LabelMismatch as refusal:
+            # The key is pressed and watched, so the refusal is always shown,
+            # but it is toasted and logged once while it lasts.
+            reason = ". ".join(skips + [str(refusal)])
+            if _announce_mismatch(state_dir, refusal):
+                _log(state_dir, now, reason)
+            print("grazr: %s" % reason)
+            return 1
         except RuntimeError as refusal:
             reason = ". ".join(skips + [str(refusal)])
             if skips and not _logged_last(state_dir, reason):
                 _log(state_dir, now, reason)
             return _refuse_swap(reason)
         print(line)
+        if not config.dry_run:
+            _clear_mismatch_notices(state_dir)
 
     if _moved(decision, config.dry_run):
         tag_all(_name_of(enrolled, next_id))
@@ -1245,11 +1276,15 @@ def _enrol_between_rotations(runtime, name, source):
     one account's credential under the other's name. An isolated login is one
     no swap touches."""
     if source:
-        return claude.enrol(runtime.paths, runtime.store, name, source)
-    with _rotation_lock(runtime.state_dir) as acquired:
-        if not acquired:
-            raise RuntimeError("Busy rotating, try again in a moment")
-        return claude.enrol(runtime.paths, runtime.store, name, source)
+        identifier = claude.enrol(runtime.paths, runtime.store, name, source)
+    else:
+        with _rotation_lock(runtime.state_dir) as acquired:
+            if not acquired:
+                raise RuntimeError("Busy rotating, try again in a moment")
+            identifier = claude.enrol(runtime.paths, runtime.store, name, source)
+    # Enrolling is how a mismatch is put right.
+    _clear_mismatch_notices(runtime.state_dir)
+    return identifier
 
 
 if __name__ == "__main__":
