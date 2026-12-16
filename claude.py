@@ -258,8 +258,9 @@ def rotate(paths, store, active_id, next_id, snapshot):
         if pending is None:
             parking = _parkable(leaving)
             # The marker goes first, so a retry can tell how far this got.
-            _write_swap_marker(paths, active_id, next_id, parking)
-            if _would_lose_a_working_login(store, active_id, parking):
+            keeping = _would_lose_a_working_login(store, active_id, parking)
+            _write_swap_marker(paths, active_id, next_id, parking, keeping)
+            if keeping:
                 kept = ". The live login was signed out, so the saved copy of the account it left was kept"
             else:
                 store.write_parked(active_id, parking)
@@ -283,17 +284,24 @@ def rotate(paths, store, active_id, next_id, snapshot):
 
 def unusable_login(blob):
     """Why a stored credential can never sign in again, or None. Only positive
-    evidence counts: no token of either kind, or a refresh token whose own
+    evidence counts: no Claude login or token of either kind, or a refresh token whose own
     expiry has passed. A credential that cannot be read, or that names no
     refresh expiry (older Claude versions do not write one), is left for
     Claude to judge, since skipping an account that works is the worse error.
     A login revoked on the server still looks valid here.
     """
     try:
-        oauth = json.loads(blob)["claudeAiOauth"]
-        if not isinstance(oauth, dict):
-            return None
-    except (AttributeError, KeyError, TypeError, ValueError):
+        parsed = json.loads(blob)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    # Signing out can leave the MCP logins and nothing else, so an object that
+    # holds no Claude login is positive evidence too.
+    oauth = parsed.get("claudeAiOauth")
+    if oauth is None:
+        return "its stored login has no tokens"
+    if not isinstance(oauth, dict):
         return None
     if not oauth.get("accessToken") and not oauth.get("refreshToken"):
         return "its stored login has no tokens"
@@ -506,7 +514,10 @@ def _pending_swap(paths, store, active_id, live):
     if arrived is not None and _same_login(live, arrived):
         return pending
     parked = store.read_parked(active_id)
-    if parked is None or _digest(parked) != pending["leaving"]:
+    # A kept copy was never replaced, so it cannot show whether anything moved.
+    # Claude may have refreshed the arriving token since, so the live login is
+    # not the outgoing one and must not be parked over it.
+    if not pending.get("kept") and (parked is None or _digest(parked) != pending["leaving"]):
         # Nothing was parked, so nothing moved. Claude refreshed the outgoing token.
         _clear_swap_marker(paths)
         return None
@@ -517,11 +528,12 @@ def _pending_swap(paths, store, active_id, live):
     )
 
 
-def _write_swap_marker(paths, active_id, next_id, leaving):
-    atomic.write(
-        os.path.join(paths.accounts_dir, SWAP_MARKER),
-        json.dumps({"active": active_id, "next": next_id, "leaving": _digest(leaving)}),
-    )
+def _write_swap_marker(paths, active_id, next_id, leaving, kept=False):
+    """`kept` says the saved copy of the outgoing account was left alone."""
+    marker = {"active": active_id, "next": next_id, "leaving": _digest(leaving)}
+    if kept:
+        marker["kept"] = True
+    atomic.write(os.path.join(paths.accounts_dir, SWAP_MARKER), json.dumps(marker))
 
 
 def _read_swap_marker(paths):

@@ -364,7 +364,8 @@ because repainting one can jump it to the bottom.
 ## Accounts whose login is gone
 
 *grazr* will not move you onto an account whose parked login is already no
-use: one with neither an access token nor a refresh token, or whose refresh
+use: one holding no Claude login or neither an access token nor a refresh
+token, or whose refresh
 token's own expiry has passed. It passes over that account, says why in
 `grazr.log` ("Skipped work: ... log it in again with `enrol`"), and picks the
 next one. If every candidate is passed over it stays where it is and says so.

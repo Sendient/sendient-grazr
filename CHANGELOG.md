@@ -9,7 +9,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - grazr no longer swaps to an account whose parked login is already no use: no
-  access or refresh token, or a refresh token whose expiry has passed. It
+  Claude login, access or refresh token, or a refresh token whose expiry has passed. It
   skips that account and says why, on every route that picks one, and
   `swap <name>` refuses it. A login revoked on the server still looks valid on
   disk and is not caught. Upstream issue 16.

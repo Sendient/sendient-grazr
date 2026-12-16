@@ -730,11 +730,16 @@ def decide(runtime=None):
                 ),
             )
             skips = [_skip_note(enrolled, identifier, reason) for identifier, reason in skipped]
-            if skipped and not isinstance(decision, tuple):
-                # Whatever was left to go to was passed over, so "nothing to
-                # rotate to" would blame the wrong thing.
+            if skipped and decision == "unenrolled":
+                # Whatever was left to go to was passed over, so "enrol a second
+                # account" would blame the wrong thing. This is still an account
+                # with nowhere to go, so it earns the same notice.
                 line = "%s. Staying on %s" % ("; ".join(skips), _name_of(enrolled, active))
+                _announce_once(state_dir, line, "grazr: no usable account", line)
                 decision, skips = "stay", []
+            elif skipped and decision == "stay":
+                line = "%s. Staying on %s" % ("; ".join(skips), _name_of(enrolled, active))
+                skips = []
             else:
                 # rotate refuses this too, but a raised error suits the person
                 # who just pressed a key, not every message of every pane.
@@ -753,9 +758,10 @@ def decide(runtime=None):
     moved = _moved(decision, config.dry_run)
     if moved:
         tag_all(_name_of(enrolled, decision[1]))
-    for note in skips:
-        if not _logged_last(state_dir, note):
-            _log(state_dir, now, note)
+    if skips:
+        # One line per decision, so the next message finds it already written
+        # whichever of its parts repeat.
+        line = ". ".join(skips + ([line] if line else []))
     # A swap is an event and goes in every time. Everything else stands until
     # something changes, and would repeat on every message of every pane.
     if line and (moved or not _logged_last(state_dir, line)):
@@ -995,6 +1001,7 @@ def swap(runtime=None, target=None):
         if active is None:
             return _refuse_swap("Not logged in, nothing to swap from")
         limits = _latest_reading(paths, active)
+        skips = []
         if target is not None:
             enrolled = accounts.load(paths, [])
             next_id = next(
@@ -1038,9 +1045,6 @@ def swap(runtime=None, target=None):
                 return _refuse_swap(str(refusal))
             next_id = chosen[1]
             skips = [_skip_note(enrolled, identifier, reason) for identifier, reason in skipped]
-            for note in skips:
-                if not _logged_last(state_dir, note):
-                    _log(state_dir, now, note)
             if next_id is None and skips:
                 return _refuse_swap("Nothing to swap to. %s" % "; ".join(skips))
         if next_id is None:
@@ -1062,7 +1066,7 @@ def swap(runtime=None, target=None):
 
     if _moved(decision, config.dry_run):
         tag_all(_name_of(enrolled, next_id))
-    _log(state_dir, now, line)
+    _log(state_dir, now, ". ".join(skips + [line]))
     return 0
 
 
