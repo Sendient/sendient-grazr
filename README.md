@@ -73,6 +73,26 @@ keychain: Claude's own login is a file only you can read, and a parked
 credential is stored the same way, in the state directory. The other state
 files hold only names, identities and the last known headroom.
 
+## This fork
+
+This is Sendient's fork of [wazum/herdr-grazr](https://github.com/wazum/herdr-grazr),
+kept because we need fixes sooner than upstream can take them. It is upstream
+0.6.0 plus:
+
+- a swap never moves onto, or saves over, a login that is already no use
+  (upstream issue 16);
+- a swap refuses when the live login belongs to another enrolled account and
+  not the one `~/.claude.json` names (upstream issue 17).
+
+See the changelog for the details. Releases are numbered `0.6.1-sendient.N`, so
+they never collide with upstream's own. The plugin id is still `wazum.grazr`,
+so an existing config and state are found by it. That also means only one of
+this fork and upstream can be installed at a time. To install the fork:
+
+```sh
+herdr plugin install Sendient/sendient-grazr
+```
+
 ## Install
 
 ```sh
