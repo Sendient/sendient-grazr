@@ -5462,7 +5462,8 @@ class ApprovedMovesTest(unittest.TestCase):
 
         self.assertEqual(added, [])
         self.assertIn("writing its config", problem)
-        self.assertEqual(len(pauses), claude.MOVES_ATTEMPTS - 1)
+        self.assertEqual(pauses, [claude.MOVES_RETRY_SECONDS] * (claude.MOVES_ATTEMPTS - 1))
+        self.assertEqual(claude.MOVES_RETRY_SECONDS, 1.0)
 
     def test_a_problem_that_waiting_cannot_fix_is_not_retried(self):
         self.write_config({"approvedAccountMoves": ["not a map"]})
@@ -5530,6 +5531,25 @@ class PendingMovesTest(unittest.TestCase):
             grazr._settle_pending_moves(self.runtime, NOW)
 
         approve.assert_not_called()
+
+    def test_a_config_that_is_valid_json_but_not_an_object_never_escapes_a_swap(self):
+        """A swap has already happened when the pending approvals are settled,
+        so nothing they hit may escape and fail it."""
+        grazr._record_moves(self.state_dir, NOW, [], "busy")
+        with open(self.config_path, "w") as handle:
+            json.dump(["not", "an", "object"], handle)
+
+        grazr._settle_pending_moves(self.runtime, NOW)
+
+        self.assertTrue(grazr._moves_pending(self.state_dir))
+
+    def test_whatever_goes_wrong_while_settling_is_left_for_the_next_swap(self):
+        grazr._record_moves(self.state_dir, NOW, [], "busy")
+
+        with mock.patch.object(claude, "approve_enrolled_moves", side_effect=KeyError("x")):
+            grazr._settle_pending_moves(self.runtime, NOW)
+
+        self.assertTrue(grazr._moves_pending(self.state_dir))
 
     def test_a_config_still_busy_leaves_the_mark_for_the_next_swap(self):
         grazr._record_moves(self.state_dir, NOW, [], "busy")
@@ -5612,6 +5632,16 @@ class StillPromptedTest(unittest.TestCase):
 
         self.assertIn("approved moves 7 min ago", line)
         self.assertIn("old prompt", line)
+
+    def test_the_line_does_not_claim_an_age_it_cannot_read(self):
+        grazr._record_moves(self.state_dir, NOW, ["k1"], None)
+
+        with mock.patch.object(grazr.os.path, "getmtime", side_effect=OSError("gone")):
+            line = grazr.note_moves_still_prompted(self.state_dir, NOW, self.spawn({"p1": self.PROMPT}))
+
+        self.assertIn("may still be asking", line)
+        self.assertNotIn("min ago", line)
+        self.assertNotIn(" 0 min", line)
 
     def test_it_is_logged_once_while_it_lasts(self):
         grazr._record_moves(self.state_dir, NOW, ["k1"], None)

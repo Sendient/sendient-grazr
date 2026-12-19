@@ -981,7 +981,7 @@ def _settle_pending_moves(runtime, now):
         _record_moves(state_dir, now, added, problem)
         if not problem:
             os.unlink(os.path.join(state_dir, APPROVED_MOVES_PENDING_FILE))
-    except (OSError, ValueError, TypeError):
+    except Exception:  # noqa: BLE001 -- the swap has happened; nothing here may fail it
         pass
 
 
@@ -1015,12 +1015,13 @@ def note_moves_still_prompted(state_dir, now, spawn=subprocess.run):
         # prompt left on screen, and reads the same.
         try:
             minutes = int((time.time() - os.path.getmtime(os.path.join(state_dir, APPROVED_MOVES_FILE))) // 60)
+            when = " %d min ago" % minutes
         except OSError:
-            minutes = 0
+            when = ""
         line = (
             "%d session(s) may still be asking about an account move, although grazr approved "
-            "moves %d min ago (an old prompt left on screen looks the same): the "
-            "approvedAccountMoves key format may have changed" % (len(asking), minutes)
+            "moves%s (an old prompt left on screen looks the same): the "
+            "approvedAccountMoves key format may have changed" % (len(asking), when)
         )
         if _logged_last(state_dir, line):
             return None

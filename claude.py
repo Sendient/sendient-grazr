@@ -861,6 +861,8 @@ def _merge_approved_moves(config_path, keys):
     added."""
     with open(config_path) as handle:
         config = json.load(handle)
+    if not isinstance(config, dict):
+        raise RuntimeError("The Claude config is not a JSON object, so grazr left it alone")
     existing = config.get(APPROVED_MOVES_KEY)
     if existing is None:
         existing = {}
