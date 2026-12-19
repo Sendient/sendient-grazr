@@ -18,6 +18,7 @@ import shlex
 import subprocess
 import sys
 import termios
+import time
 import tty
 from collections import namedtuple
 from datetime import datetime, timezone
@@ -236,6 +237,7 @@ def act_on(decision, runtime, active_id, limits, enrolled=(), now=None):
     )
     accounts.mark_first_reading_due(paths, next_id)
     now = now or datetime.now(timezone.utc)
+    _settle_pending_moves(runtime, now)
     per_account = _per_account(config, enrolled)
     own = core.thresholds_of(active_id, config.thresholds, per_account)
     low = core.shortfall(limits or [], now, own)
@@ -929,6 +931,7 @@ def _log(state_dir, now, line):
 
 
 APPROVED_MOVES_FILE = "approved-moves.json"
+APPROVED_MOVES_PENDING_FILE = "approved-moves-pending"
 # What a Claude session shows when its sign-in moved to an account nobody
 # approved the move to.
 MOVE_PROMPT = "belongs to another account"
@@ -948,6 +951,8 @@ def _record_moves(state_dir, now, added, problem):
     try:
         if problem:
             _log(state_dir, now, "Could not approve account moves: %s" % problem)
+            # Not forgotten: the next swap writes every enrolled pair.
+            atomic.write(os.path.join(state_dir, APPROVED_MOVES_PENDING_FILE), "")
         if added:
             recorded = _recorded_moves(state_dir)
             atomic.write(
@@ -956,6 +961,27 @@ def _record_moves(state_dir, now, added, problem):
             )
             _log(state_dir, now, "Approved %d account moves" % len(added))
     except OSError:
+        pass
+
+
+def _moves_pending(state_dir):
+    return os.path.exists(os.path.join(state_dir, APPROVED_MOVES_PENDING_FILE))
+
+
+def _settle_pending_moves(runtime, now):
+    """If an earlier write of the approvals failed (Claude was holding its
+    config), write every enrolled pair now, and forget the mark only once that
+    worked. Best-effort and quick: it runs after a swap, and nothing waits on
+    it."""
+    try:
+        paths, _, state_dir, _ = runtime
+        if not _moves_pending(state_dir):
+            return
+        added, problem = claude.approve_enrolled_moves(paths)
+        _record_moves(state_dir, now, added, problem)
+        if not problem:
+            os.unlink(os.path.join(state_dir, APPROVED_MOVES_PENDING_FILE))
+    except (OSError, ValueError, TypeError):
         pass
 
 
@@ -984,9 +1010,17 @@ def note_moves_still_prompted(state_dir, now, spawn=subprocess.run):
         ]
         if not asking:
             return None
+        # Herdr does not say how old a pane's screen is, so the age that helps
+        # is how long ago grazr last approved: a prompt older than that is a
+        # prompt left on screen, and reads the same.
+        try:
+            minutes = int((time.time() - os.path.getmtime(os.path.join(state_dir, APPROVED_MOVES_FILE))) // 60)
+        except OSError:
+            minutes = 0
         line = (
-            "%d session(s) are still asking about an account move although grazr approved "
-            "moves: the approvedAccountMoves key format may have changed" % len(asking)
+            "%d session(s) may still be asking about an account move, although grazr approved "
+            "moves %d min ago (an old prompt left on screen looks the same): the "
+            "approvedAccountMoves key format may have changed" % (len(asking), minutes)
         )
         if _logged_last(state_dir, line):
             return None

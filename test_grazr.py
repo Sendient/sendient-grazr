@@ -5280,7 +5280,7 @@ class ApprovedMovesTest(unittest.TestCase):
         self.write_config({"numStartups": 1})
         os.mkdir(self.config_path + ".lock")
 
-        added, problem = claude.approve_moves(self.paths, [self.ONE, self.TWO])
+        added, problem = claude.approve_moves(self.paths, [self.ONE, self.TWO], sleep=lambda seconds: None)
 
         self.assertEqual(added, [])
         self.assertTrue(problem)
@@ -5407,6 +5407,150 @@ class ApprovedMovesTest(unittest.TestCase):
         self.assertIn("read-only", reported[0])
 
 
+    # -- finishing an interrupted swap, and a config Claude is holding
+
+    def test_finishing_an_interrupted_swap_approves_the_login_it_switches_to(self):
+        """A swap that was interrupted after the credential moved is finished
+        by the next swap, to whichever account was already installed. The
+        approvals belong to that move, not to the one just asked for."""
+        self.write_config({"oauthAccount": dict(self.ONE), "projects": {}})
+        self.enrolled(self.ONE, self.TWO, self.THREE)
+        store = FakeStore(
+            live=_login(access="one"),
+            parked={
+                self.TWO["accountUuid"]: _login(access="two"),
+                self.THREE["accountUuid"]: _login(access="three"),
+            },
+        )
+        with mock.patch.object(claude, "_merge_approved_moves", side_effect=OSError("down")), \
+                mock.patch.object(claude, "_merge_oauth_account", side_effect=OSError("killed")):
+            with self.assertRaises(OSError):
+                claude.rotate(self.paths, store, self.ONE["accountUuid"], self.TWO["accountUuid"], None)
+        self.assertEqual(self.moves(), {})
+
+        with self.assertRaises(RuntimeError) as finished:
+            claude.rotate(self.paths, store, self.ONE["accountUuid"], self.THREE["accountUuid"], None)
+
+        self.assertIn("Finished a swap to", str(finished.exception))
+        self.assertEqual(self.read_config()["oauthAccount"]["accountUuid"], self.TWO["accountUuid"])
+        self.assertEqual(
+            set(self.moves()), {self.key(self.ONE, self.TWO), self.key(self.TWO, self.ONE)}
+        )
+
+    def test_a_busy_config_is_tried_again_after_a_moment(self):
+        self.write_config({"numStartups": 1})
+        lock = self.config_path + ".lock"
+        os.mkdir(lock)
+        pauses = []
+
+        def pause(seconds):
+            pauses.append(seconds)
+            os.rmdir(lock)
+
+        added, problem = claude.approve_moves(self.paths, [self.ONE, self.TWO], sleep=pause)
+
+        self.assertIsNone(problem)
+        self.assertEqual(len(added), 2)
+        self.assertEqual(len(pauses), 1)
+
+    def test_a_config_that_stays_busy_is_given_up_on_after_a_few_tries(self):
+        self.write_config({"numStartups": 1})
+        os.mkdir(self.config_path + ".lock")
+        pauses = []
+
+        added, problem = claude.approve_moves(self.paths, [self.ONE, self.TWO], sleep=pauses.append)
+
+        self.assertEqual(added, [])
+        self.assertIn("writing its config", problem)
+        self.assertEqual(len(pauses), claude.MOVES_ATTEMPTS - 1)
+
+    def test_a_problem_that_waiting_cannot_fix_is_not_retried(self):
+        self.write_config({"approvedAccountMoves": ["not a map"]})
+        pauses = []
+
+        claude.approve_moves(self.paths, [self.ONE, self.TWO], sleep=pauses.append)
+
+        self.assertEqual(pauses, [])
+
+    def test_every_enrolled_pair_can_be_approved_in_one_go(self):
+        self.write_config({"oauthAccount": dict(self.ONE)})
+        self.enrolled(self.ONE, self.TWO, self.THREE)
+
+        added, problem = claude.approve_enrolled_moves(self.paths)
+
+        self.assertIsNone(problem)
+        self.assertEqual(len(added), 6)
+
+
+class PendingMovesTest(unittest.TestCase):
+    """Approvals that could not be written are not forgotten: the next swap
+    writes them."""
+
+    def setUp(self):
+        self.state_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.state_dir, True)
+        self.directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.directory, True)
+        self.accounts_dir = os.path.join(self.directory, "accounts")
+        os.mkdir(self.accounts_dir)
+        self.config_path = os.path.join(self.directory, ".claude.json")
+        self.paths = claude.Paths(
+            config_path=self.config_path, config_dir=self.directory, accounts_dir=self.accounts_dir
+        )
+        self.runtime = grazr.Runtime(paths=self.paths, store=None, state_dir=self.state_dir, config=None)
+        self.one = {"accountUuid": "aaaaaaaa-0000-4000-8000-000000000001", "organizationUuid": "bbbbbbbb-0000-4000-8000-00000000000a"}
+        self.two = {"accountUuid": "aaaaaaaa-0000-4000-8000-000000000002", "organizationUuid": "bbbbbbbb-0000-4000-8000-00000000000a"}
+        for identity in (self.one, self.two):
+            with open(os.path.join(self.accounts_dir, identity["accountUuid"] + ".json"), "w") as handle:
+                json.dump({"name": identity["accountUuid"][-1], "oauthAccount": identity}, handle)
+        with open(self.config_path, "w") as handle:
+            json.dump({"oauthAccount": self.one}, handle)
+
+    def test_a_problem_marks_the_approvals_pending(self):
+        grazr._record_moves(self.state_dir, NOW, [], "Claude is writing its config")
+
+        self.assertTrue(grazr._moves_pending(self.state_dir))
+
+    def test_nothing_pending_when_nothing_went_wrong(self):
+        grazr._record_moves(self.state_dir, NOW, ["k1"], None)
+
+        self.assertFalse(grazr._moves_pending(self.state_dir))
+
+    def test_settling_writes_every_enrolled_pair_and_clears_the_mark(self):
+        grazr._record_moves(self.state_dir, NOW, [], "busy")
+
+        grazr._settle_pending_moves(self.runtime, NOW)
+
+        with open(self.config_path) as handle:
+            self.assertEqual(len(json.load(handle)["approvedAccountMoves"]), 2)
+        self.assertFalse(grazr._moves_pending(self.state_dir))
+
+    def test_settling_does_nothing_when_nothing_is_pending(self):
+        with mock.patch.object(claude, "approve_enrolled_moves") as approve:
+            grazr._settle_pending_moves(self.runtime, NOW)
+
+        approve.assert_not_called()
+
+    def test_a_config_still_busy_leaves_the_mark_for_the_next_swap(self):
+        grazr._record_moves(self.state_dir, NOW, [], "busy")
+        os.mkdir(self.config_path + ".lock")
+
+        with mock.patch.object(claude.time, "sleep"):
+            grazr._settle_pending_moves(self.runtime, NOW)
+
+        self.assertTrue(grazr._moves_pending(self.state_dir))
+
+
+class SwapSettlesPendingMovesTest(EnrolledPairFixture):
+    def test_a_swap_settles_what_an_earlier_write_left_pending(self):
+        grazr._record_moves(self.state_dir, NOW, [], "busy")
+
+        with mock.patch.object(grazr, "_settle_pending_moves") as settle:
+            self.invoke(grazr.swap)
+
+        self.assertEqual(settle.call_count, 1)
+
+
 class StillPromptedTest(unittest.TestCase):
     """The approval key format is not documented and may change. When a session
     still asks about a move grazr approved, grazr says so in its log instead of
@@ -5456,8 +5600,18 @@ class StillPromptedTest(unittest.TestCase):
 
         line = grazr.note_moves_still_prompted(self.state_dir, NOW, self.spawn({"p1": self.PROMPT}))
 
-        self.assertIn("still asking", line)
+        self.assertIn("may still be asking", line)
         self.assertIn("approvedAccountMoves", self.log())
+
+    def test_the_line_says_how_long_ago_grazr_approved_and_that_an_old_prompt_looks_the_same(self):
+        grazr._record_moves(self.state_dir, NOW, ["k1"], None)
+        long_ago = time.time() - 7 * 60
+        os.utime(os.path.join(self.state_dir, grazr.APPROVED_MOVES_FILE), (long_ago, long_ago))
+
+        line = grazr.note_moves_still_prompted(self.state_dir, NOW, self.spawn({"p1": self.PROMPT}))
+
+        self.assertIn("approved moves 7 min ago", line)
+        self.assertIn("old prompt", line)
 
     def test_it_is_logged_once_while_it_lasts(self):
         grazr._record_moves(self.state_dir, NOW, ["k1"], None)
@@ -5467,13 +5621,13 @@ class StillPromptedTest(unittest.TestCase):
         again = grazr.note_moves_still_prompted(self.state_dir, NOW, spawn)
 
         self.assertIsNone(again)
-        self.assertEqual(self.log().count("still asking"), 1)
+        self.assertEqual(self.log().count("may still be asking"), 1)
 
     def test_a_pane_that_is_not_asking_logs_nothing(self):
         grazr._record_moves(self.state_dir, NOW, ["k1"], None)
 
         self.assertIsNone(grazr.note_moves_still_prompted(self.state_dir, NOW, self.spawn({"p1": "all good"})))
-        self.assertNotIn("still asking", self.log())
+        self.assertNotIn("still be asking", self.log())
 
     def test_nothing_grazr_approved_means_nothing_to_blame(self):
         """A prompt for a move grazr never wrote (another organisation) is the

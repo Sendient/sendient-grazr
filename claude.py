@@ -271,9 +271,18 @@ def rotate(paths, store, active_id, next_id, snapshot, on_moves=None):
         if leaving is None:
             raise RuntimeError("There is no live credential to park, so grazr is not swapping")
         renew()
-        _approve_swap_moves(paths, identity, on_moves)
-        renew()
         pending = _pending_swap(paths, store, active_id, leaving)
+        renew()
+        # The approvals are for the login this call actually moves to. An
+        # interrupted swap to another account is finished first, so that is the
+        # account arriving, not the one just asked for.
+        arriving_identity = identity
+        if pending is not None and pending["next"] != next_id:
+            try:
+                arriving_identity = accounts.read(paths, pending["next"])["oauthAccount"]
+            except (OSError, ValueError, KeyError, TypeError):
+                arriving_identity = None
+        _approve_swap_moves(paths, arriving_identity, on_moves)
         renew()
         kept = unsure = None
         if pending is None:
@@ -779,12 +788,11 @@ def _carry_shared_keys(arriving, leaving):
     return json.dumps(incoming)
 
 
+CONFIG_BUSY = "Claude is writing its config, so grazr is not swapping now"
+
+
 def _config_lock(config_path):
-    return _proper_lock(
-        config_path + ".lock",
-        CONFIG_LOCK_STALE_MS,
-        "Claude is writing its config, so grazr is not swapping now",
-    )
+    return _proper_lock(config_path + ".lock", CONFIG_LOCK_STALE_MS, CONFIG_BUSY)
 
 
 def _merge_oauth_account(config_path, oauth_account):
@@ -869,18 +877,36 @@ def _merge_approved_moves(config_path, keys):
     return added
 
 
-def approve_moves(paths, identities):
+MOVES_ATTEMPTS = 3
+MOVES_RETRY_SECONDS = 1.0
+
+
+def approve_moves(paths, identities, sleep=None):
     """Approve the same-organisation moves between these logins in the live
     Claude config. Returns (keys added, problem). A problem never raises: an
-    approval is never worth failing an enrolment or a swap over."""
+    approval is never worth failing an enrolment or a swap over. A config
+    Claude is writing at that moment is tried again after a moment, a few
+    times; any other problem waiting cannot fix is returned at once."""
     keys = same_org_moves(identities)
     if not keys:
         return [], None
-    try:
-        with _config_lock(paths.config_path):
-            return _merge_approved_moves(paths.config_path, keys), None
-    except (OSError, ValueError, RuntimeError) as problem:
-        return [], str(problem)
+    problem = None
+    for attempt in range(MOVES_ATTEMPTS):
+        if attempt:
+            (sleep or time.sleep)(MOVES_RETRY_SECONDS)
+        try:
+            with _config_lock(paths.config_path):
+                return _merge_approved_moves(paths.config_path, keys), None
+        except (OSError, ValueError, RuntimeError) as failure:
+            problem = str(failure)
+            if problem != CONFIG_BUSY:
+                break
+    return [], problem
+
+
+def approve_enrolled_moves(paths, sleep=None):
+    """Every pair of enrolled accounts, both directions."""
+    return approve_moves(paths, _enrolled_identities(paths), sleep)
 
 
 def _live_identity(paths):
@@ -907,7 +933,7 @@ def _enrolled_identities(paths):
 def _approve_enrolled_moves(paths, on_moves):
     """After an enrolment: every pair of enrolled accounts, both directions."""
     try:
-        added, problem = approve_moves(paths, _enrolled_identities(paths))
+        added, problem = approve_enrolled_moves(paths)
     except Exception as unexpected:  # noqa: BLE001 -- never worth failing an enrolment over
         added, problem = [], str(unexpected)
     if on_moves:
