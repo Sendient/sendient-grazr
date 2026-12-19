@@ -20,7 +20,17 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   logged and never stops the swap. Moves between organisations are left to
   Claude's prompt.
 - The key format is not documented and may change. When a pane still asks about
-  a move after grazr approved moves, grazr says so in its log.
+  a move after grazr approved moves, grazr says so in its log. The line says
+  "may", because an old prompt left on screen looks the same, and gives how
+  long ago grazr last approved moves.
+
+### Fixed
+
+- Finishing an interrupted swap approves the login it actually switches to,
+  not the one the new swap asked for.
+- If Claude is holding its config when approvals are written, grazr tries again
+  a few times a second apart. If it is still held, the approvals are marked
+  pending and the next swap writes every enrolled pair.
 
 ## 0.6.1-sendient.1 - 2026-12-16
 
