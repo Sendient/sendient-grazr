@@ -227,7 +227,13 @@ def act_on(decision, runtime, active_id, limits, enrolled=(), now=None):
     if dry_run:
         return "DRY_RUN: would rotate %s -> %s" % (name_of(active_id), name_of(next_id))
 
-    note = claude.rotate(paths, store, active_id, next_id, limits)
+    note_moves_still_prompted(state_dir, now or datetime.now(timezone.utc))
+    note = claude.rotate(
+        paths, store, active_id, next_id, limits,
+        on_moves=lambda added, problem: _record_moves(
+            state_dir, now or datetime.now(timezone.utc), added, problem
+        ),
+    )
     accounts.mark_first_reading_due(paths, next_id)
     now = now or datetime.now(timezone.utc)
     per_account = _per_account(config, enrolled)
@@ -922,6 +928,74 @@ def _log(state_dir, now, line):
         handle.write("%s %s\n" % (now.astimezone().strftime("%Y-%m-%d %H:%M:%S"), line))
 
 
+APPROVED_MOVES_FILE = "approved-moves.json"
+# What a Claude session shows when its sign-in moved to an account nobody
+# approved the move to.
+MOVE_PROMPT = "belongs to another account"
+MOVE_PROMPT_LINES = 40
+
+
+def _moves_recorder(state_dir):
+    return lambda added, problem: _record_moves(
+        state_dir, datetime.now(timezone.utc), added, problem
+    )
+
+
+def _record_moves(state_dir, now, added, problem):
+    """Remember which approvals grazr wrote, and log what happened. Best-effort:
+    the log and the record are for the person reading them, and nothing waits
+    on either."""
+    try:
+        if problem:
+            _log(state_dir, now, "Could not approve account moves: %s" % problem)
+        if added:
+            recorded = _recorded_moves(state_dir)
+            atomic.write(
+                os.path.join(state_dir, APPROVED_MOVES_FILE),
+                json.dumps(recorded + [key for key in added if key not in recorded]),
+            )
+            _log(state_dir, now, "Approved %d account moves" % len(added))
+    except OSError:
+        pass
+
+
+def _recorded_moves(state_dir):
+    try:
+        with open(os.path.join(state_dir, APPROVED_MOVES_FILE)) as handle:
+            stored = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    return [key for key in stored if isinstance(key, str)] if isinstance(stored, list) else []
+
+
+def note_moves_still_prompted(state_dir, now, spawn=subprocess.run):
+    """Log when a Claude pane still asks about an account move although grazr
+    approved moves. The key format is undocumented, so a release that changes
+    it shows up here rather than as every pane stalling without a word. Returns
+    the line logged, or None. Never raises."""
+    try:
+        if not _recorded_moves(state_dir):
+            return None
+        asking = [
+            pane_id
+            for pane_id, _ in _claude_panes(spawn)
+            if MOVE_PROMPT
+            in _herdr(spawn, "pane", "read", pane_id, "--lines", str(MOVE_PROMPT_LINES))
+        ]
+        if not asking:
+            return None
+        line = (
+            "%d session(s) are still asking about an account move although grazr approved "
+            "moves: the approvedAccountMoves key format may have changed" % len(asking)
+        )
+        if _logged_last(state_dir, line):
+            return None
+        _log(state_dir, now, line)
+        return line
+    except (OSError, ValueError):
+        return None
+
+
 def _logged_last(state_dir, line, within=False):
     """Whether the log already ends with this line, timestamp aside, or with a
     line that holds it."""
@@ -1285,12 +1359,16 @@ def _enrol_between_rotations(runtime, name, source):
     one account's credential under the other's name. An isolated login is one
     no swap touches."""
     if source:
-        identifier = claude.enrol(runtime.paths, runtime.store, name, source)
+        identifier = claude.enrol(
+            runtime.paths, runtime.store, name, source, on_moves=_moves_recorder(runtime.state_dir)
+        )
     else:
         with _rotation_lock(runtime.state_dir) as acquired:
             if not acquired:
                 raise RuntimeError("Busy rotating, try again in a moment")
-            identifier = claude.enrol(runtime.paths, runtime.store, name, source)
+            identifier = claude.enrol(
+                runtime.paths, runtime.store, name, source, on_moves=_moves_recorder(runtime.state_dir)
+            )
     # Enrolling is how a mismatch is put right.
     _clear_mismatch_notices(runtime.state_dir, involving=identifier)
     return identifier

@@ -163,7 +163,7 @@ def active_account(paths):
     return label.lower() if isinstance(label, str) else label
 
 
-def enrol(paths, store, name, source_config_dir=None):
+def enrol(paths, store, name, source_config_dir=None, on_moves=None):
     """Copy an existing login into grazr's keeping. Authentication is always
     Claude's own `claude auth login`; grazr never sees a password. `source_config_dir`
     is an isolated CLAUDE_CONFIG_DIR, so enrolling a second account never
@@ -200,6 +200,7 @@ def enrol(paths, store, name, source_config_dir=None):
             "snapshot": None,
         },
     )
+    _approve_enrolled_moves(paths, on_moves)
     return account_id
 
 
@@ -226,7 +227,7 @@ class LabelMismatch(RuntimeError):
         self.matched, self.matched_name = matched, matched_name
 
 
-def rotate(paths, store, active_id, next_id, snapshot):
+def rotate(paths, store, active_id, next_id, snapshot, on_moves=None):
     """Park the live credential under the account leaving, install the one
     arriving, and move the identity with it. Every refusal happens before the
     first write, and a failure part-way is resumed by the next attempt rather
@@ -269,6 +270,8 @@ def rotate(paths, store, active_id, next_id, snapshot):
         leaving = store.read_live()
         if leaving is None:
             raise RuntimeError("There is no live credential to park, so grazr is not swapping")
+        renew()
+        _approve_swap_moves(paths, identity, on_moves)
         renew()
         pending = _pending_swap(paths, store, active_id, leaving)
         renew()
@@ -796,3 +799,131 @@ def _merge_oauth_account(config_path, oauth_account):
     atomic.write(config_path, json.dumps(config))
 
 
+# Claude stops a session whose sign-in moves to another account until the move
+# is approved, and an approval is one key in this top-level map of its config.
+# The format is not documented and may change, so grazr only ever adds to the
+# map and says in its log when a session still asks.
+APPROVED_MOVES_KEY = "approvedAccountMoves"
+
+
+def _login_ref(identity):
+    """`login:<account>:<organisation>` for one identity, or None when either
+    id is missing. Read from the identity itself, never assumed."""
+    if not isinstance(identity, dict):
+        return None
+    account, organisation = identity.get("accountUuid"), identity.get("organizationUuid")
+    if not (isinstance(account, str) and account and isinstance(organisation, str) and organisation):
+        return None
+    return "login:%s:%s" % (account, organisation)
+
+
+def move_key(leaving, arriving):
+    """The key Claude records for approving a move from one login to another.
+    One direction only: the reverse move is a different key."""
+    left, arrived = _login_ref(leaving), _login_ref(arriving)
+    if left is None or arrived is None:
+        return None
+    return "%s>%s" % (left, arrived)
+
+
+def same_org_moves(identities):
+    """Every move between two of these logins, both directions, and only where
+    both belong to one organisation. Continuing a conversation under another
+    organisation's account shares its history with that organisation, so across
+    organisations the prompt stays."""
+    keys = []
+    for leaving in identities:
+        for arriving in identities:
+            if leaving is arriving or not isinstance(leaving, dict) or not isinstance(arriving, dict):
+                continue
+            if leaving.get("accountUuid") == arriving.get("accountUuid"):
+                continue
+            if leaving.get("organizationUuid") != arriving.get("organizationUuid"):
+                continue
+            key = move_key(leaving, arriving)
+            if key and key not in keys:
+                keys.append(key)
+    return keys
+
+
+def _merge_approved_moves(config_path, keys):
+    """Caller holds the config lock. Re-reads the file now, because running
+    sessions rewrite it every few minutes, adds the keys that are missing and
+    nothing else, and writes only if something was missing. Returns the keys
+    added."""
+    with open(config_path) as handle:
+        config = json.load(handle)
+    existing = config.get(APPROVED_MOVES_KEY)
+    if existing is None:
+        existing = {}
+    if not isinstance(existing, dict):
+        raise RuntimeError("%s in the Claude config is not a map, so grazr left it alone" % APPROVED_MOVES_KEY)
+    added = [key for key in keys if key not in existing]
+    if not added:
+        return []
+    merged = dict(existing)
+    for key in added:
+        merged[key] = True
+    config[APPROVED_MOVES_KEY] = merged
+    atomic.write(config_path, json.dumps(config))
+    return added
+
+
+def approve_moves(paths, identities):
+    """Approve the same-organisation moves between these logins in the live
+    Claude config. Returns (keys added, problem). A problem never raises: an
+    approval is never worth failing an enrolment or a swap over."""
+    keys = same_org_moves(identities)
+    if not keys:
+        return [], None
+    try:
+        with _config_lock(paths.config_path):
+            return _merge_approved_moves(paths.config_path, keys), None
+    except (OSError, ValueError, RuntimeError) as problem:
+        return [], str(problem)
+
+
+def _live_identity(paths):
+    try:
+        with open(paths.config_path) as handle:
+            identity = json.load(handle).get("oauthAccount")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return identity if isinstance(identity, dict) else None
+
+
+def _enrolled_identities(paths):
+    found = []
+    for entry in accounts.load(paths, []):
+        try:
+            identity = accounts.read(paths, entry.id).get("oauthAccount")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(identity, dict):
+            found.append(identity)
+    return found
+
+
+def _approve_enrolled_moves(paths, on_moves):
+    """After an enrolment: every pair of enrolled accounts, both directions."""
+    try:
+        added, problem = approve_moves(paths, _enrolled_identities(paths))
+    except Exception as unexpected:  # noqa: BLE001 -- never worth failing an enrolment over
+        added, problem = [], str(unexpected)
+    if on_moves:
+        on_moves(added, problem)
+
+
+def _approve_swap_moves(paths, arriving, on_moves):
+    """Before a swap switches: the move out and the move back, for the login
+    Claude is on now and the one arriving. The caller holds the config lock, so
+    this merges directly rather than taking it again."""
+    added, problem = [], None
+    try:
+        keys = same_org_moves([_live_identity(paths), arriving])
+        if keys:
+            added = _merge_approved_moves(paths.config_path, keys)
+    except Exception as unexpected:  # noqa: BLE001 -- a failed approval never stops the swap
+        problem = str(unexpected)
+    if on_moves:
+        on_moves(added, problem)
