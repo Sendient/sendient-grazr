@@ -4,6 +4,24 @@ Notable changes to *grazr*, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the versions
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- A swap no longer stops every open Claude session on "This session belongs to
+  another account". Claude asks for approval each time the sign-in moves to an
+  account a session did not start under, and records it in the
+  `approvedAccountMoves` map of its config, one direction per entry. grazr now
+  adds those entries itself, for two enrolled accounts in the same organisation
+  only: at enrolment for every pair of enrolled accounts, in both directions,
+  and at a swap, before it switches, for the move out and the move back.
+  Existing entries and every other key in the config are kept, the file is read
+  again under Claude's config lock just before the write, and a failed write is
+  logged and never stops the swap. Moves between organisations are left to
+  Claude's prompt.
+- The key format is not documented and may change. When a pane still asks about
+  a move after grazr approved moves, grazr says so in its log.
+
 ## 0.6.1-sendient.1 - 2026-12-16
 
 The first release of the Sendient fork, on top of upstream 0.6.0. The version

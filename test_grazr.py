@@ -2883,7 +2883,7 @@ class ActOnDecisionTest(unittest.TestCase):
 
     def act(self, decision, dry_run=False, limits=None, accounts=None, now=None):
         with mock.patch.object(
-            claude, "rotate", lambda *arguments: self.rotations.append(arguments)
+            claude, "rotate", lambda *arguments, **_: self.rotations.append(arguments)
         ), mock.patch.object(grazr, "notify", self.record_notice):
             return grazr.act_on(
                 decision,
@@ -2908,7 +2908,7 @@ class ActOnDecisionTest(unittest.TestCase):
 
     def test_the_line_carries_what_the_swap_reported(self):
         """Only the swap sees the arriving credential."""
-        with mock.patch.object(claude, "rotate", lambda *arguments: ". Its token had expired"), \
+        with mock.patch.object(claude, "rotate", lambda *arguments, **_: ". Its token had expired"), \
                 mock.patch.object(grazr, "notify", self.record_notice):
             line = grazr.act_on(
                 ("rotate", "uuid-personal"), self.runtime(), "uuid-work", [], [], NOW
@@ -3164,7 +3164,7 @@ class EnrolledPairFixture(unittest.TestCase):
         self.tags = []
         self.lock_free_while_tagging = []
 
-    def record_rotation(self, *arguments):
+    def record_rotation(self, *arguments, **_):
         if getattr(self, "raises", None):
             raise self.raises
         if self.refusal:
@@ -3987,7 +3987,7 @@ class StatuslineTest(EnrolledPairFixture):
         self.run_statusline(self.payload(used=90))
         runtime = self.runtime()
 
-        with mock.patch.object(claude, "enrol", lambda *args: "uuid-other"):
+        with mock.patch.object(claude, "enrol", lambda *args, **_: "uuid-other"):
             grazr._enrol_between_rotations(runtime, "other", None)
         self.run_statusline(self.payload(used=91))
 
@@ -3996,7 +3996,7 @@ class StatuslineTest(EnrolledPairFixture):
     def test_a_returning_mismatch_is_logged_even_after_its_old_line(self):
         self.raises = claude.LabelMismatch("uuid-work", "work", "uuid-personal", "personal", "mismatch text")
         self.run_statusline(self.payload(used=90))
-        with mock.patch.object(claude, "enrol", lambda *args: "uuid-work"):
+        with mock.patch.object(claude, "enrol", lambda *args, **_: "uuid-work"):
             grazr._enrol_between_rotations(self.runtime(), "work", None)
         self.run_statusline(self.payload(used=91))
 
@@ -4008,7 +4008,7 @@ class StatuslineTest(EnrolledPairFixture):
         self.run_statusline(self.payload(used=90))
         runtime = self.runtime()
 
-        with mock.patch.object(claude, "enrol", lambda *args: "uuid-work"):
+        with mock.patch.object(claude, "enrol", lambda *args, **_: "uuid-work"):
             grazr._enrol_between_rotations(runtime, "work", None)
         self.run_statusline(self.payload(used=91))
 
@@ -4319,7 +4319,7 @@ class ConnectTest(EnrolledPairFixture):
         self.assertEqual(self.notices, [])
 
     def test_enrolling_connects_the_status_line(self):
-        with mock.patch.object(claude, "enrol", lambda *arguments: "uuid-third"), \
+        with mock.patch.object(claude, "enrol", lambda *arguments, **_: "uuid-third"), \
              mock.patch("builtins.input", lambda prompt: "third"):
             _, printed = self.invoke(lambda runtime: grazr._enrol_from(runtime, None))
 
@@ -4333,7 +4333,7 @@ class ConnectTest(EnrolledPairFixture):
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         enrolled = []
 
-        with mock.patch.object(claude, "enrol", lambda *arguments: enrolled.append(arguments)), \
+        with mock.patch.object(claude, "enrol", lambda *arguments, **_: enrolled.append(arguments)), \
              mock.patch("builtins.input", lambda prompt: "third"):
             code, printed = self.invoke(lambda runtime: grazr._enrol_from(runtime, None))
 
@@ -5135,6 +5135,359 @@ class ReserveEndsWithTheWeekTest(unittest.TestCase):
         config = SimpleNamespace(account_thresholds={"chat": {"weekly": 6}})
         chat = core.Account("id-chat", "chat", self.week(5, 2))
         self.assertEqual(grazr._per_account(config, [chat], self.NOW), {"id-chat": {"weekly": 6}})
+
+
+class ApprovedMovesTest(unittest.TestCase):
+    """Claude stops a session when the sign-in moves to another account, until
+    the move is approved. An approval is one key in the top-level
+    `approvedAccountMoves` map of Claude's config, for one direction only. The
+    uuids here are made up."""
+
+    ONE = {"accountUuid": "aaaaaaaa-0000-4000-8000-000000000001", "organizationUuid": "bbbbbbbb-0000-4000-8000-00000000000a"}
+    TWO = {"accountUuid": "aaaaaaaa-0000-4000-8000-000000000002", "organizationUuid": "bbbbbbbb-0000-4000-8000-00000000000a"}
+    THREE = {"accountUuid": "aaaaaaaa-0000-4000-8000-000000000003", "organizationUuid": "bbbbbbbb-0000-4000-8000-00000000000a"}
+    OUTSIDER = {"accountUuid": "aaaaaaaa-0000-4000-8000-000000000004", "organizationUuid": "bbbbbbbb-0000-4000-8000-00000000000b"}
+
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.directory, True)
+        self.accounts_dir = os.path.join(self.directory, "accounts")
+        os.mkdir(self.accounts_dir)
+        self.config_path = os.path.join(self.directory, ".claude.json")
+        self.paths = claude.Paths(
+            config_path=self.config_path, config_dir=self.directory, accounts_dir=self.accounts_dir
+        )
+
+    def key(self, leaving, arriving):
+        return "login:%s:%s>login:%s:%s" % (
+            leaving["accountUuid"], leaving["organizationUuid"],
+            arriving["accountUuid"], arriving["organizationUuid"],
+        )
+
+    def write_config(self, config):
+        with open(self.config_path, "w") as handle:
+            json.dump(config, handle)
+
+    def read_config(self):
+        with open(self.config_path) as handle:
+            return json.load(handle)
+
+    def moves(self):
+        return self.read_config().get("approvedAccountMoves", {})
+
+    def enrolled(self, *identities):
+        for identity in identities:
+            with open(os.path.join(self.accounts_dir, identity["accountUuid"] + ".json"), "w") as handle:
+                json.dump({"name": identity["accountUuid"][-1], "oauthAccount": identity}, handle)
+
+    # -- the key and the pairs
+
+    def test_the_key_names_both_logins_with_the_arrow_between_them(self):
+        self.assertEqual(
+            claude.move_key(self.ONE, self.TWO),
+            "login:aaaaaaaa-0000-4000-8000-000000000001:bbbbbbbb-0000-4000-8000-00000000000a"
+            ">login:aaaaaaaa-0000-4000-8000-000000000002:bbbbbbbb-0000-4000-8000-00000000000a",
+        )
+
+    def test_an_identity_without_an_organisation_has_no_key(self):
+        self.assertIsNone(claude.move_key({"accountUuid": self.ONE["accountUuid"]}, self.TWO))
+        self.assertIsNone(claude.move_key(self.ONE, {"accountUuid": "", "organizationUuid": "x"}))
+        self.assertIsNone(claude.move_key(self.ONE, None))
+
+    def test_the_pairs_are_both_directions_and_the_same_organisation_only(self):
+        keys = claude.same_org_moves([self.ONE, self.TWO, self.OUTSIDER])
+
+        self.assertEqual(sorted(keys), sorted([self.key(self.ONE, self.TWO), self.key(self.TWO, self.ONE)]))
+
+    def test_n_accounts_in_one_organisation_make_n_times_n_minus_one_keys(self):
+        self.assertEqual(len(claude.same_org_moves([self.ONE, self.TWO, self.THREE])), 6)
+
+    # -- the fixture test the change is held to
+
+    def test_a_sample_config_keeps_every_key_and_gains_only_the_same_organisation_pairs(self):
+        before = {
+            "oauthAccount": dict(self.ONE, displayName="A name"),
+            "projects": {"/some/project": {"history": [1, 2, 3]}},
+            "numStartups": 7,
+            "approvedAccountMoves": {self.key(self.ONE, self.TWO): True, "login:kept:elsewhere>login:also:kept": True},
+        }
+        self.write_config(before)
+        self.enrolled(self.ONE, self.TWO, self.THREE, self.OUTSIDER)
+
+        added, problem = claude.approve_moves(self.paths, [self.ONE, self.TWO, self.THREE, self.OUTSIDER])
+
+        self.assertIsNone(problem)
+        after = self.read_config()
+        for untouched in ("oauthAccount", "projects", "numStartups"):
+            self.assertEqual(after[untouched], before[untouched])
+        expected = set(before["approvedAccountMoves"]) | set(claude.same_org_moves([self.ONE, self.TWO, self.THREE]))
+        self.assertEqual(set(after["approvedAccountMoves"]), expected)
+        self.assertTrue(all(value is True for value in after["approvedAccountMoves"].values()))
+        # Five were missing: six pairs, one already approved.
+        self.assertEqual(len(added), 5)
+        outsider = self.OUTSIDER["accountUuid"]
+        self.assertFalse([key for key in after["approvedAccountMoves"] if outsider in key])
+
+    # -- merge, never replace
+
+    def test_an_approval_already_in_the_map_is_left_exactly_as_it_is(self):
+        self.write_config({"approvedAccountMoves": {self.key(self.ONE, self.TWO): False}})
+
+        added, _ = claude.approve_moves(self.paths, [self.ONE, self.TWO])
+
+        self.assertEqual(self.moves()[self.key(self.ONE, self.TWO)], False)
+        self.assertEqual(added, [self.key(self.TWO, self.ONE)])
+
+    def test_nothing_is_written_when_nothing_is_missing(self):
+        self.write_config({"approvedAccountMoves": {k: True for k in claude.same_org_moves([self.ONE, self.TWO])}})
+
+        with mock.patch.object(atomic, "write") as write:
+            added, problem = claude.approve_moves(self.paths, [self.ONE, self.TWO])
+
+        self.assertEqual((added, problem), ([], None))
+        write.assert_not_called()
+
+    def test_a_map_of_an_unexpected_shape_is_not_replaced(self):
+        self.write_config({"approvedAccountMoves": ["not", "a", "map"]})
+
+        added, problem = claude.approve_moves(self.paths, [self.ONE, self.TWO])
+
+        self.assertEqual(added, [])
+        self.assertTrue(problem)
+        self.assertEqual(self.read_config()["approvedAccountMoves"], ["not", "a", "map"])
+
+    def test_the_file_is_read_again_just_before_the_write(self):
+        """Running sessions rewrite the config every few minutes, so a copy
+        taken before the lock is already out of date."""
+        self.write_config({"numStartups": 1})
+        real_lock = claude._config_lock
+
+        @contextlib.contextmanager
+        def lock_then_a_session_writes(path):
+            with real_lock(path) as renew:
+                self.write_config({"numStartups": 2, "addedByASession": True})
+                yield renew
+
+        with mock.patch.object(claude, "_config_lock", lock_then_a_session_writes):
+            claude.approve_moves(self.paths, [self.ONE, self.TWO])
+
+        after = self.read_config()
+        self.assertEqual(after["numStartups"], 2)
+        self.assertTrue(after["addedByASession"])
+        self.assertEqual(len(after["approvedAccountMoves"]), 2)
+
+    def test_a_config_claude_is_writing_is_a_problem_not_a_crash(self):
+        self.write_config({"numStartups": 1})
+        os.mkdir(self.config_path + ".lock")
+
+        added, problem = claude.approve_moves(self.paths, [self.ONE, self.TWO])
+
+        self.assertEqual(added, [])
+        self.assertTrue(problem)
+        self.assertEqual(self.read_config(), {"numStartups": 1})
+
+    def test_a_missing_or_unreadable_config_is_a_problem_not_a_crash(self):
+        self.assertEqual(claude.approve_moves(self.paths, [self.ONE, self.TWO])[0], [])
+        with open(self.config_path, "w") as handle:
+            handle.write("{not json")
+        added, problem = claude.approve_moves(self.paths, [self.ONE, self.TWO])
+        self.assertEqual(added, [])
+        self.assertTrue(problem)
+
+    # -- at a swap
+
+    def swap_fixture(self, arriving=None):
+        arriving = arriving or self.TWO
+        self.write_config({"oauthAccount": dict(self.ONE), "projects": {}})
+        self.enrolled(self.ONE, arriving)
+        return FakeStore(live="LIVE-ONE", parked={arriving["accountUuid"]: "PARKED-TWO"})
+
+    def test_a_swap_approves_both_directions_before_it_switches(self):
+        store = self.swap_fixture()
+        seen = []
+        real_write_live = store.write_live
+
+        def write_live(blob):
+            seen.append(dict(self.moves()))
+            real_write_live(blob)
+
+        store.write_live = write_live
+
+        claude.rotate(self.paths, store, self.ONE["accountUuid"], self.TWO["accountUuid"], None)
+
+        self.assertEqual(
+            set(seen[0]), {self.key(self.ONE, self.TWO), self.key(self.TWO, self.ONE)}
+        )
+        self.assertEqual(self.read_config()["oauthAccount"]["accountUuid"], self.TWO["accountUuid"])
+
+    def test_a_swap_reports_what_it_approved(self):
+        store = self.swap_fixture()
+        reported = []
+
+        claude.rotate(
+            self.paths, store, self.ONE["accountUuid"], self.TWO["accountUuid"], None,
+            on_moves=lambda added, problem: reported.append((sorted(added), problem)),
+        )
+
+        self.assertEqual(reported, [(sorted([self.key(self.ONE, self.TWO), self.key(self.TWO, self.ONE)]), None)])
+
+    def test_a_swap_between_two_organisations_approves_nothing(self):
+        store = self.swap_fixture(arriving=self.OUTSIDER)
+
+        claude.rotate(self.paths, store, self.ONE["accountUuid"], self.OUTSIDER["accountUuid"], None)
+
+        self.assertEqual(self.moves(), {})
+        self.assertEqual(self.read_config()["oauthAccount"]["accountUuid"], self.OUTSIDER["accountUuid"])
+
+    def test_a_swap_that_cannot_approve_still_swaps_and_says_why(self):
+        store = self.swap_fixture()
+        reported = []
+
+        with mock.patch.object(claude, "_merge_approved_moves", side_effect=OSError("disk full")):
+            claude.rotate(
+                self.paths, store, self.ONE["accountUuid"], self.TWO["accountUuid"], None,
+                on_moves=lambda added, problem: reported.append((added, problem)),
+            )
+
+        self.assertEqual(self.read_config()["oauthAccount"]["accountUuid"], self.TWO["accountUuid"])
+        self.assertEqual(store.live, "PARKED-TWO")
+        self.assertEqual(reported[0][0], [])
+        self.assertIn("disk full", reported[0][1])
+
+    def test_the_leaving_login_is_read_from_the_live_config_not_the_saved_copy(self):
+        """The saved identity can be older than the login Claude is on."""
+        store = self.swap_fixture()
+        stale = dict(self.ONE, organizationUuid="bbbbbbbb-0000-4000-8000-00000000000b")
+        self.enrolled(stale)
+
+        claude.rotate(self.paths, store, self.ONE["accountUuid"], self.TWO["accountUuid"], None)
+
+        self.assertIn(self.key(self.ONE, self.TWO), self.moves())
+
+    # -- at enrolment
+
+    def test_enrolling_approves_every_pair_of_enrolled_accounts_both_ways(self):
+        self.write_config({"oauthAccount": dict(self.THREE), "projects": {}})
+        self.enrolled(self.ONE, self.TWO, self.OUTSIDER)
+        store = FakeStore(live="LIVE-THREE")
+        reported = []
+
+        claude.enrol(self.paths, store, "three", on_moves=lambda a, p: reported.append((a, p)))
+
+        self.assertEqual(
+            set(self.moves()), set(claude.same_org_moves([self.ONE, self.TWO, self.THREE]))
+        )
+        self.assertEqual(len(reported[0][0]), 6)
+
+    def test_enrolling_from_an_isolated_login_approves_in_the_live_config(self):
+        self.write_config({"oauthAccount": dict(self.ONE)})
+        self.enrolled(self.ONE)
+        source = os.path.join(self.directory, "isolated")
+        os.mkdir(source)
+        with open(os.path.join(source, ".claude.json"), "w") as handle:
+            json.dump({"oauthAccount": dict(self.TWO)}, handle)
+        store = FakeStore(live="LIVE-ONE", isolated={source: "ISOLATED-TWO"})
+
+        claude.enrol(self.paths, store, "two", source)
+
+        self.assertEqual(set(self.moves()), set(claude.same_org_moves([self.ONE, self.TWO])))
+        with open(os.path.join(source, ".claude.json")) as handle:
+            self.assertNotIn("approvedAccountMoves", json.load(handle))
+
+    def test_enrolling_still_enrols_when_the_approvals_cannot_be_written(self):
+        self.write_config({"oauthAccount": dict(self.TWO)})
+        self.enrolled(self.ONE)
+        store = FakeStore(live="LIVE-TWO")
+        reported = []
+
+        with mock.patch.object(claude, "_merge_approved_moves", side_effect=OSError("read-only")):
+            identifier = claude.enrol(self.paths, store, "two", on_moves=lambda a, p: reported.append(p))
+
+        self.assertEqual(identifier, self.TWO["accountUuid"])
+        self.assertIn("read-only", reported[0])
+
+
+class StillPromptedTest(unittest.TestCase):
+    """The approval key format is not documented and may change. When a session
+    still asks about a move grazr approved, grazr says so in its log instead of
+    leaving every pane stalled with no explanation."""
+
+    PROMPT = "This session belongs to another account. Send a message to see your options."
+
+    def setUp(self):
+        self.state_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.state_dir, True)
+        patcher = mock.patch.dict(os.environ, {"HERDR_BIN_PATH": "/herdr"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def spawn(self, screens):
+        def run(arguments, **_):
+            if arguments[1:3] == ["agent", "list"]:
+                agents = [{"agent": "claude", "pane_id": pane} for pane in screens]
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"result": {"agents": agents}}))
+            if arguments[1:3] == ["pane", "read"]:
+                return SimpleNamespace(returncode=0, stdout=screens[arguments[3]])
+            raise AssertionError(arguments)
+
+        return run
+
+    def log(self):
+        try:
+            with open(os.path.join(self.state_dir, grazr.LOG)) as handle:
+                return handle.read()
+        except OSError:
+            return ""
+
+    def test_recording_what_was_approved_keeps_it_for_later(self):
+        grazr._record_moves(self.state_dir, NOW, ["k1", "k2"], None)
+
+        self.assertEqual(grazr._recorded_moves(self.state_dir), ["k1", "k2"])
+        self.assertIn("Approved 2 account moves", self.log())
+
+    def test_a_problem_writing_them_is_logged(self):
+        grazr._record_moves(self.state_dir, NOW, [], "Claude is writing its config")
+
+        self.assertIn("Could not approve account moves: Claude is writing its config", self.log())
+        self.assertEqual(grazr._recorded_moves(self.state_dir), [])
+
+    def test_a_pane_still_asking_after_grazr_approved_is_logged(self):
+        grazr._record_moves(self.state_dir, NOW, ["k1"], None)
+
+        line = grazr.note_moves_still_prompted(self.state_dir, NOW, self.spawn({"p1": self.PROMPT}))
+
+        self.assertIn("still asking", line)
+        self.assertIn("approvedAccountMoves", self.log())
+
+    def test_it_is_logged_once_while_it_lasts(self):
+        grazr._record_moves(self.state_dir, NOW, ["k1"], None)
+        spawn = self.spawn({"p1": self.PROMPT})
+
+        grazr.note_moves_still_prompted(self.state_dir, NOW, spawn)
+        again = grazr.note_moves_still_prompted(self.state_dir, NOW, spawn)
+
+        self.assertIsNone(again)
+        self.assertEqual(self.log().count("still asking"), 1)
+
+    def test_a_pane_that_is_not_asking_logs_nothing(self):
+        grazr._record_moves(self.state_dir, NOW, ["k1"], None)
+
+        self.assertIsNone(grazr.note_moves_still_prompted(self.state_dir, NOW, self.spawn({"p1": "all good"})))
+        self.assertNotIn("still asking", self.log())
+
+    def test_nothing_grazr_approved_means_nothing_to_blame(self):
+        """A prompt for a move grazr never wrote (another organisation) is the
+        prompt working as it should."""
+        self.assertIsNone(grazr.note_moves_still_prompted(self.state_dir, NOW, self.spawn({"p1": self.PROMPT})))
+        self.assertEqual(self.log(), "")
+
+    def test_a_herdr_that_cannot_be_read_is_not_an_error(self):
+        grazr._record_moves(self.state_dir, NOW, ["k1"], None)
+
+        def broken(arguments, **_):
+            raise OSError("gone")
+
+        self.assertIsNone(grazr.note_moves_still_prompted(self.state_dir, NOW, broken))
 
 
 if __name__ == "__main__":
