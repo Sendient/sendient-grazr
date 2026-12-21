@@ -1,0 +1,6 @@
+github:
+  repo: Sendient/sendient-grazr
+paths:
+  tree_root: docs/tree
+repo:
+  type: standalone  # master | standalone — detected at init time; override if wrong
