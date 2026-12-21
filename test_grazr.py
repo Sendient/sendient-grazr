@@ -3229,6 +3229,14 @@ class EnrolledPairFixture(unittest.TestCase):
         with open(path, "w") as handle:
             json.dump(stored, handle)
 
+    def write_below_readings(self, count, identifier="uuid-work"):
+        path = os.path.join(self.state_dir, "accounts", identifier + ".json")
+        with open(path) as handle:
+            stored = json.load(handle)
+        stored["below_readings"] = count
+        with open(path, "w") as handle:
+            json.dump(stored, handle)
+
     def write_login(self, account_uuid="uuid-work"):
         with open(os.path.join(self.claude_dir, ".claude.json"), "w") as handle:
             json.dump({"oauthAccount": {"accountUuid": account_uuid}}, handle)
@@ -3556,14 +3564,6 @@ class StatuslineTest(EnrolledPairFixture):
         # One low reading already on record, so a low one here is the second in
         # a row. The damping has tests of its own, below.
         self.write_below_readings(1)
-
-    def write_below_readings(self, count, identifier="uuid-work"):
-        path = os.path.join(self.state_dir, "accounts", identifier + ".json")
-        with open(path) as handle:
-            stored = json.load(handle)
-        stored["below_readings"] = count
-        with open(path, "w") as handle:
-            json.dump(stored, handle)
 
     def payload(self, used, resets_at=None):
         return json.dumps({"rate_limits": {"five_hour": {
@@ -4931,6 +4931,8 @@ class SkipDeadLoginTest(EnrolledPairFixture):
     def setUp(self):
         super().setUp()
         self.parked["uuid-personal"] = SIGNED_OUT
+        # One low reading on record, so a low one here is the second.
+        self.write_below_readings(1)
 
     def add_third(self):
         with open(os.path.join(self.state_dir, "accounts", "uuid-third.json"), "w") as f:
