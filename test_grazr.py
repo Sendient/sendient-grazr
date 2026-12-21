@@ -185,6 +185,39 @@ class DecideTest(unittest.TestCase):
         )
 
 
+class UnconfirmedReadingTest(unittest.TestCase):
+    """One reading under the thresholds does not move the active account off.
+    Every other reason to rotate stands on its own."""
+
+    def test_an_unconfirmed_low_reading_stays(self):
+        limits = [limit(group="session", remaining=5)]
+        spare = account("spare", snapshot=[limit(group="session", remaining=90, resets_at=LATER)])
+
+        self.assertEqual(
+            decide(limits, "work", [spare], now=NOW, thresholds=THRESHOLDS, confirmed=False), "stay"
+        )
+        self.assertEqual(decide(limits, "work", [spare], now=NOW, thresholds=THRESHOLDS), ("rotate", "spare"))
+
+    def test_the_exhaustion_fallback_does_not_wait_for_a_second_reading(self):
+        limits = [limit(group="session", remaining=2)]
+        low = account("low", snapshot=[limit(group="session", remaining=14, resets_at=LATER)])
+
+        self.assertEqual(
+            decide(limits, "work", [low], now=NOW, thresholds=THRESHOLDS, confirmed=False), ("rotate", "low")
+        )
+
+    def test_expiring_sooner_does_not_wait_for_a_second_reading(self):
+        week = [limit(group="weekly", remaining=98, resets_at=NOW + timedelta(days=7))]
+        sooner = account("sooner", snapshot=[
+            limit(group="weekly", remaining=40, resets_at=NOW + timedelta(days=2)),
+        ])
+
+        self.assertEqual(
+            decide(week, "work", [sooner], now=NOW, thresholds=THRESHOLDS, confirmed=False),
+            ("rotate", "sooner"),
+        )
+
+
 class ExpiringSoonerTest(unittest.TestCase):
     """A weekly window's leftover is lost at its reset. So once the active
     account's week is fresh, an account whose week ends sooner goes first."""
@@ -3517,6 +3550,20 @@ class StatuslineTest(EnrolledPairFixture):
     """grazr sits in Claude's status line, so it sees every message's reading
     and can move before the next one."""
 
+    def setUp(self):
+        super().setUp()
+        # One low reading already on record, so a low one here is the second in
+        # a row. The damping has tests of its own, below.
+        self.write_below_readings(1)
+
+    def write_below_readings(self, count, identifier="uuid-work"):
+        path = os.path.join(self.state_dir, "accounts", identifier + ".json")
+        with open(path) as handle:
+            stored = json.load(handle)
+        stored["below_readings"] = count
+        with open(path, "w") as handle:
+            json.dump(stored, handle)
+
     def payload(self, used, resets_at=None):
         return json.dumps({"rate_limits": {"five_hour": {
             "used_percentage": used, "resets_at": resets_at,
@@ -3529,6 +3576,70 @@ class StatuslineTest(EnrolledPairFixture):
                 runtime, payload, detach=lambda: grazr.decide(runtime)
             )
         )
+
+    def snapshot_of(self, identifier="uuid-work"):
+        with open(os.path.join(self.state_dir, "accounts", identifier + ".json")) as handle:
+            return {entry["group"]: entry["remaining"] for entry in json.load(handle)["snapshot"]}
+
+    def test_one_low_reading_does_not_rotate_but_two_in_a_row_do(self):
+        self.write_below_readings(0)
+
+        self.run_statusline(self.payload(used=90))
+        self.assertEqual(self.rotations, [])
+
+        self.run_statusline(self.payload(used=91))
+        self.assertEqual(self.rotations[0][2:4], ("uuid-work", "uuid-personal"))
+
+    def test_a_reading_with_headroom_between_two_low_ones_ends_the_run(self):
+        self.write_below_readings(0)
+
+        first = datetime.now(timezone.utc) + timedelta(hours=3)
+        for used, hours in ((90, 0), (10, 5), (92, 10)):
+            self.run_statusline(self.payload(used=used, resets_at=int((first + timedelta(hours=hours)).timestamp())))
+
+        self.assertEqual(self.rotations, [])
+
+    def test_a_swap_clears_the_run_of_low_readings_on_the_account_it_installs(self):
+        self.write_below_readings(1, "uuid-personal")
+
+        accounts.mark_first_reading_due(
+            claude.Paths(
+                config_path=None, config_dir=self.claude_dir,
+                accounts_dir=os.path.join(self.state_dir, "accounts"),
+            ),
+            "uuid-personal",
+        )
+
+        self.assertEqual(
+            accounts.below_readings(
+                claude.Paths(
+                    config_path=None, config_dir=self.claude_dir,
+                    accounts_dir=os.path.join(self.state_dir, "accounts"),
+                ),
+                "uuid-personal",
+            ),
+            0,
+        )
+
+    def test_a_higher_reading_in_the_same_window_is_not_recorded(self):
+        """Usage in a window only goes up. A pane still on another login can
+        land a higher figure on the active account, and it must not stand."""
+        self.write_below_readings(0)
+        window = int((datetime.now(timezone.utc) + timedelta(hours=3)).timestamp())
+
+        self.run_statusline(self.payload(used=96, resets_at=window))
+        self.run_statusline(self.payload(used=81, resets_at=window))
+
+        self.assertEqual(self.snapshot_of(), {"session": 4})
+
+    def test_a_new_window_is_recorded_whatever_the_old_one_showed(self):
+        self.write_below_readings(0)
+        window = datetime.now(timezone.utc) + timedelta(hours=3)
+
+        self.run_statusline(self.payload(used=96, resets_at=int(window.timestamp())))
+        self.run_statusline(self.payload(used=81, resets_at=int((window + timedelta(hours=5)).timestamp())))
+
+        self.assertEqual(self.snapshot_of(), {"session": 19})
 
     def test_a_low_reading_rotates_before_the_next_message(self):
         self.run_statusline(self.payload(used=90))
@@ -4664,7 +4775,8 @@ class InjectedRuntimeTest(unittest.TestCase):
         os.makedirs(claude_dir)
         for identifier, name in (("uuid-work", "work"), ("uuid-personal", "personal")):
             with open(os.path.join(state_dir, "accounts", identifier + ".json"), "w") as handle:
-                json.dump({"name": name, "oauthAccount": {"accountUuid": identifier}}, handle)
+                json.dump({"name": name, "oauthAccount": {"accountUuid": identifier},
+                           "below_readings": 1}, handle)
         with open(os.path.join(claude_dir, ".claude.json"), "w") as handle:
             json.dump({"oauthAccount": {"accountUuid": "uuid-work"}}, handle)
 

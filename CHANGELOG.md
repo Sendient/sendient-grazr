@@ -4,6 +4,16 @@ Notable changes to *grazr*, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the versions
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- The active account is left for being below its thresholds only after two
+  readings in a row. One reading from a pane still on another login could
+  land on it and cost a swap; the run is kept in the account's file as
+  `below_readings`. Expiring-sooner swaps, swaps by hand and the fallback
+  when every account is low act on the first reading as before.
+
 ## 0.6.1-sendient.2 - 2026-12-19
 
 ### Added
