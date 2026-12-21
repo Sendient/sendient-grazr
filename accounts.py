@@ -84,14 +84,19 @@ def write(paths, identifier, account):
     )
 
 
-def record_snapshot(paths, identifier, snapshot):
+def record_snapshot(paths, identifier, snapshot, below=None):
     """Best-effort: the swap has already happened, so an account we never
-    enrolled is nothing to record against rather than a reason to fail."""
+    enrolled is nothing to record against rather than a reason to fail.
+    `below` says whether this reading is under the account's thresholds: it
+    counts the readings in a row that were, and a reading that is not ends the
+    run. None, for a parked account nobody read, leaves the count alone."""
     try:
         account = read(paths, identifier)
     except (OSError, ValueError):
         return
     account["snapshot"] = snapshot_to_json(snapshot)
+    if below is not None:
+        account["below_readings"] = account.get("below_readings", 0) + 1 if below else 0
     write(paths, identifier, account)
 
 
@@ -104,6 +109,8 @@ def mark_first_reading_due(paths, identifier, due=True):
         return
     if due:
         account["first_reading_due"] = True
+        # A run of low readings from before it was parked says nothing now.
+        account.pop("below_readings", None)
     else:
         account.pop("first_reading_due", None)
     write(paths, identifier, account)
@@ -114,6 +121,15 @@ def first_reading_due(paths, identifier):
         return read(paths, identifier).get("first_reading_due") is True
     except (OSError, ValueError, AttributeError):
         return False
+
+
+def below_readings(paths, identifier):
+    """How many readings in a row have been under this account's thresholds."""
+    try:
+        count = read(paths, identifier).get("below_readings", 0)
+    except (OSError, ValueError, AttributeError):
+        return 0
+    return count if isinstance(count, int) and not isinstance(count, bool) else 0
 
 
 def snapshot_to_json(snapshot):

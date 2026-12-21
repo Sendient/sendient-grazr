@@ -59,6 +59,11 @@ ENABLED=1
 DRY_RUN=0                # 1 = log the decision, do not swap
 """
 
+# Readings in a row under its thresholds before the active account is left for
+# being low. A pane still on another login can land its figures on the active
+# account once, and one such reading must not cost a swap.
+CONFIRMING_READINGS = 2
+
 _THRESHOLD_KEYS = {"REMAINING_SESSION": ("session", 15), "REMAINING_WEEKLY": ("weekly", 10)}
 _FLAG_KEYS = (("ENABLED", True), ("DRY_RUN", False))
 # A margin past half the window would rule out going back for good.
@@ -599,7 +604,12 @@ def statusline(runtime=None, payload=None, spawn=subprocess.run, detach=None):
         if core.moved(previous, limits) and accounts.first_reading_due(paths, active):
             _log(state_dir, now, "First reading on %s after the swap: %s" % (name, _cost(previous, limits)))
             accounts.mark_first_reading_due(paths, active, due=False)
-        accounts.record_snapshot(paths, active, limits)
+        accounts.record_snapshot(
+            paths, active, limits,
+            below=core.needs_rotation(
+                limits, now, core.thresholds_of(active, config.thresholds, _per_account(config, enrolled))
+            ),
+        )
         # A parked account is the one grazr chose to leave, so what its window
         # had left when it ran out is the number that says whether leaving was
         # right. Nobody reads for it, so its record is checked here instead,
@@ -757,11 +767,13 @@ def decide(runtime=None):
         enrolled = accounts.load(paths, config.accounts)
         per_account = _per_account(config, enrolled)
         skips, forced = [], False
+        confirmed = accounts.below_readings(paths, active) >= CONFIRMING_READINGS
         try:
             decision, skipped = _without_unusable(
                 store, enrolled,
                 lambda candidates: core.decide(
-                    limits, active, candidates, now, config.thresholds, per_account, config.return_margin
+                    limits, active, candidates, now, config.thresholds, per_account, config.return_margin,
+                    confirmed=confirmed,
                 ),
                 claude.pending_swap_target(paths, active),
             )
