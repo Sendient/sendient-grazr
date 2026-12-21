@@ -119,14 +119,16 @@ def decide(
 ):
     """`confirmed` says the reading below the thresholds is the second in a row.
     One alone, from a pane that may still be on another login, does not move
-    an account off a good one for being low. It does not hold back the other
-    reasons to rotate."""
+    an account for being low, whether for a better one or the least bad. It does
+    not hold back the other reasons to rotate."""
     if not needs_rotation(limits, now, thresholds_of(active, thresholds, per_account)):
         sooner = expiring_sooner(limits, active, accounts, now, thresholds, per_account, return_margin)
         return ("rotate", sooner) if sooner else "stay"
     chosen = next_account(active, accounts, now, thresholds, per_account)
     if chosen:
         return ("rotate", chosen) if confirmed else "stay"
+    if not confirmed:
+        return "stay"
     # "Every account is spent" would be a claim about accounts that do not exist.
     others = [entry for entry in accounts if entry.id != active]
     if not others:

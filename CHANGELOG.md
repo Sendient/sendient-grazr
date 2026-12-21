@@ -11,8 +11,9 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The active account is left for being below its thresholds only after two
   readings in a row. One reading from a pane still on another login could
   land on it and cost a swap; the run is kept in the account's file as
-  `below_readings`. Expiring-sooner swaps, swaps by hand and the fallback
-  when every account is low act on the first reading as before.
+  `below_readings`. This holds for the fallback when every account is low as
+  well. Expiring-sooner swaps and swaps by hand act on the first reading as
+  before.
 
 ## 0.6.1-sendient.2 - 2026-12-19
 

@@ -198,13 +198,14 @@ class UnconfirmedReadingTest(unittest.TestCase):
         )
         self.assertEqual(decide(limits, "work", [spare], now=NOW, thresholds=THRESHOLDS), ("rotate", "spare"))
 
-    def test_the_exhaustion_fallback_does_not_wait_for_a_second_reading(self):
+    def test_the_exhaustion_fallback_waits_for_a_second_reading_too(self):
         limits = [limit(group="session", remaining=2)]
         low = account("low", snapshot=[limit(group="session", remaining=14, resets_at=LATER)])
 
         self.assertEqual(
-            decide(limits, "work", [low], now=NOW, thresholds=THRESHOLDS, confirmed=False), ("rotate", "low")
+            decide(limits, "work", [low], now=NOW, thresholds=THRESHOLDS, confirmed=False), "stay"
         )
+        self.assertEqual(decide(limits, "work", [low], now=NOW, thresholds=THRESHOLDS), ("rotate", "low"))
 
     def test_expiring_sooner_does_not_wait_for_a_second_reading(self):
         week = [limit(group="weekly", remaining=98, resets_at=NOW + timedelta(days=7))]
