@@ -6089,7 +6089,7 @@ class HintsFileTests(EnrolledPairFixture):
             "accounts": {"personal": {"needs_login": True}} if accounts is None else accounts,
         }
         document.update(overrides)
-        with open(os.path.join(self.state_dir, "oracle-hints.json"), "w") as handle:
+        with open(os.path.join(self.state_dir, "advice.json"), "w") as handle:
             json.dump(document, handle)
 
     log = ArrivalCheckTests.log
@@ -6110,6 +6110,18 @@ class HintsFileTests(EnrolledPairFixture):
         self.assertTrue(flag)
         self.assertEqual(kept[0].remaining, 5)
         self.assertNotIn("sk-secret", repr((advice, written)))
+
+    def test_a_file_under_any_other_name_is_ignored(self):
+        nothing = self.read()
+        for other in ("hints.json", "advice-old.json"):
+            with open(os.path.join(self.state_dir, other), "w") as handle:
+                json.dump({"version": 1, "written_at": datetime.now(timezone.utc).isoformat(),
+                           "accounts": {"personal": {"needs_login": True}}}, handle)
+
+        self.assertEqual(self.read(), nothing)
+        self.assertEqual(nothing[0], {})
+        code, printed = self.invoke(grazr.swap)
+        self.assertNotIn("Nothing to swap to", printed)
 
     def test_a_needs_login_flag_makes_the_account_ineligible(self):
         self.hints()
@@ -6147,7 +6159,7 @@ class HintsFileTests(EnrolledPairFixture):
         self.assertEqual((code, self.rotations), (1, []))
 
     def test_advice_that_cannot_be_trusted_is_ignored_whole_and_logged_once(self):
-        path = os.path.join(self.state_dir, "oracle-hints.json")
+        path = os.path.join(self.state_dir, "advice.json")
         old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
 
         def text(content):

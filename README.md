@@ -497,7 +497,7 @@ revoked has not been verified.
 ### Advice from outside
 
 *grazr* makes no network call and runs no probe of its own. A separate usage
-monitor may leave advice in `oracle-hints.json` in *grazr*'s state directory,
+monitor may leave advice in `advice.json` in *grazr*'s state directory,
 which *grazr* only reads:
 
 ```json
