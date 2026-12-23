@@ -17,9 +17,16 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `repair-label` makes the label in Claude's config name the account whose
-  saved login matches the live credential, when exactly one does. It is a
-  command, never automatic, and moves no credential.
+- A swap is now checked by its first reading. If the account it moved to says
+  nothing for `ARRIVAL_WAIT` minutes (default 10, 0 turns it off), the next
+  status line, decision or swap key swaps back to the account it left when that
+  can take over, and marks the new one as needing a login until it is enrolled
+  again. A login revoked on the server looks valid on disk, so silence is the
+  only sign.
+- `oracle-hints.json` in the state directory: advice from a separate usage
+  monitor, only ever read (`needs_login` flags and newer readings). A file that
+  is old (`HINTS_MAX_AGE`, default 30 minutes), too large, malformed or
+  unreadable is ignored whole and logged once. The format is in the README.
 - `NEVER_USE_FILE` and `NEVER_USE_KEYS` in `config.env` name a file you keep
   and the keys in it that list accounts to never swap onto. A barred account is
   skipped by the automatic path and by `swap`, `swap_next` and `swap <name>`.

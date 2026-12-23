@@ -136,6 +136,8 @@ REMAINING_SESSION=15     # rotate when the 5-hour window has less than this left
 REMAINING_WEEKLY=10      # what is left below this expires unused at the weekly reset
 RETURN_MARGIN=10         # points above its threshold a parked week needs to go back for it
 ACCOUNTS="work personal" # preference order, first with headroom wins
+ARRIVAL_WAIT=10          # minutes to wait for a swap's first reading before swapping back (0 = off)
+HINTS_MAX_AGE=30         # minutes an advice file stays good
 ENABLED=1
 DRY_RUN=0                # 1 = log the decision, do not swap
 ```

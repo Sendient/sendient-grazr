@@ -21,7 +21,7 @@ import termios
 import time
 import tty
 from collections import namedtuple
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import accounts
 import atomic
@@ -34,8 +34,9 @@ import stores
 # threshold a parked account needs before going back for its week is worth a swap.
 Config = namedtuple(
     "Config",
-    "thresholds accounts enabled dry_run account_thresholds return_margin never_use_file never_use_keys",
-    defaults=({}, core.RETURN_MARGIN, "", ()),
+    "thresholds accounts enabled dry_run account_thresholds return_margin never_use_file never_use_keys "
+    "arrival_wait hints_max_age",
+    defaults=({}, core.RETURN_MARGIN, "", (), 10, 30),
 )
 
 Runtime = namedtuple("Runtime", "paths store state_dir config")
@@ -59,6 +60,11 @@ ACCOUNTS=""
 ENABLED=1
 DRY_RUN=0                # 1 = log the decision, do not swap
 
+# Minutes to wait for a swap's first reading before swapping back (0 = off).
+ARRIVAL_WAIT=10
+# Minutes an outside monitor's advice file stays good.
+HINTS_MAX_AGE=30
+
 # Accounts never to swap onto, kept in a file you own. The file holds
 # KEY=value lines, and each key named here holds account names or emails,
 # separated by commas or spaces. Both unset: nothing is barred.
@@ -75,6 +81,10 @@ _THRESHOLD_KEYS = {"REMAINING_SESSION": ("session", 15), "REMAINING_WEEKLY": ("w
 _FLAG_KEYS = (("ENABLED", True), ("DRY_RUN", False))
 # A margin past half the window would rule out going back for good.
 RETURN_MARGIN_CEILING = 50
+ARRIVAL_WAIT_CEILING = 120
+HINTS_MAX_AGE_CEILING = 1440
+ARRIVAL_PENDING = "arrival-pending"
+HINTS_NOTICE = "hints-file"
 
 LOG = "grazr.log"
 PREVIOUS_STATUSLINE = "statusline.previous.json"
@@ -193,7 +203,7 @@ def _herdr(spawn, *arguments):
     return completed.stdout if completed.returncode == 0 else ""
 
 
-def act_on(decision, runtime, active_id, limits, enrolled=(), now=None):
+def act_on(decision, runtime, active_id, limits, enrolled=(), now=None, arrival=True):
     """Carry out what core.decide concluded, and report it. Returns the line
     that goes to stdout, which Herdr keeps in `herdr plugin log`."""
     paths, store, state_dir, config = runtime
@@ -249,6 +259,8 @@ def act_on(decision, runtime, active_id, limits, enrolled=(), now=None):
     )
     accounts.mark_first_reading_due(paths, next_id)
     now = now or datetime.now(timezone.utc)
+    if arrival and config.arrival_wait:
+        _write_arrival(paths, state_dir, next_id, active_id, now, enrolled)
     _settle_pending_moves(runtime, now)
     per_account = _per_account(config, enrolled)
     own = core.thresholds_of(active_id, config.thresholds, per_account)
@@ -272,7 +284,7 @@ def act_on(decision, runtime, active_id, limits, enrolled=(), now=None):
     # file's, which a rotation does not mend.
     notices = {
         key: seen for key, seen in _read_notices(state_dir).items()
-        if key.startswith("unreadable:") or key == NEVER_USE_NOTICE
+        if key.startswith("unreadable:") or key in (NEVER_USE_NOTICE, HINTS_NOTICE)
     }
     notices[line] = _tried(shown)
     _write_notices(state_dir, notices)
@@ -457,6 +469,10 @@ def load_config(path):
     )
     flags = [_flag(settings.pop(key, None), key, default) for key, default in _FLAG_KEYS]
     accounts = shlex.split(settings.pop("ACCOUNTS", "") or "")
+    arrival_wait = _percent(settings.pop("ARRIVAL_WAIT", None), "ARRIVAL_WAIT", 10, ARRIVAL_WAIT_CEILING)
+    hints_max_age = _percent(settings.pop("HINTS_MAX_AGE", None), "HINTS_MAX_AGE", 30, HINTS_MAX_AGE_CEILING)
+    if hints_max_age < 1:
+        raise ValueError("HINTS_MAX_AGE must be between 1 and %d, got 0" % HINTS_MAX_AGE_CEILING)
     never_use_file = os.path.expanduser(settings.pop("NEVER_USE_FILE", "") or "")
     never_use_keys = tuple(shlex.split(settings.pop("NEVER_USE_KEYS", "") or ""))
     if len(set(accounts)) != len(accounts):
@@ -488,6 +504,8 @@ def load_config(path):
         return_margin=return_margin,
         never_use_file=never_use_file,
         never_use_keys=never_use_keys,
+        arrival_wait=arrival_wait,
+        hints_max_age=hints_max_age,
     )
 
 
@@ -592,10 +610,19 @@ def statusline(runtime=None, payload=None, spawn=subprocess.run, detach=None):
 
     if not config.enabled:
         return 0
+    due = _arrival_due(state_dir, config, datetime.now(timezone.utc))
+
+    def overdue():
+        # A payload with no usable reading from the target, even none at all:
+        # a dead login is silent. A good reading from it is an arrival, however late.
+        if due:
+            (detach or (lambda: _detach_decide(state_dir)))()
+        return 0
+
     limits = claude.statusline_limits(payload)
     if limits is None:
         _warn_unreadable(state_dir, payload)
-        return 0
+        return overdue()
     _disarm_unreadable(state_dir, payload)
     active = claude.active_account(paths)
     if active is None:
@@ -603,8 +630,9 @@ def statusline(runtime=None, payload=None, spawn=subprocess.run, detach=None):
         return 0
     enrolled = accounts.load(paths, [])
     if _left_behind(limits, active, enrolled, accounts.first_reading_due(paths, active)):
-        return 0
+        return overdue()
     now = datetime.now(timezone.utc)
+    _note_arrival(state_dir, active, now, _name_of(enrolled, active))
     with _file_lock(os.path.join(state_dir, "readings.lock"), wait=True):
         previous = _latest_reading(paths, active)
         name = _name_of(enrolled, active)
@@ -647,6 +675,158 @@ def statusline(runtime=None, payload=None, spawn=subprocess.run, detach=None):
         return 0
     (detach or (lambda: _detach_decide(state_dir)))()
     return 0
+
+
+def _arrival_path(state_dir):
+    return os.path.join(state_dir, ARRIVAL_PENDING)
+
+
+def _write_arrival(paths, state_dir, target, previous, now, enrolled):
+    """What a swap leaves for its first reading to prove it worked."""
+    resets = sorted({
+        limit.resets_at.isoformat()
+        for entry in enrolled if entry.id == target and isinstance(entry.snapshot, list)
+        for limit in entry.snapshot if limit.resets_at
+    })
+    # Any reading recorded for the target later changes its file, whichever pane sent it.
+    try:
+        seen = os.stat(os.path.join(paths.accounts_dir, target + ".json")).st_mtime_ns
+    except OSError:
+        seen = None
+    atomic.write(
+        _arrival_path(state_dir),
+        json.dumps({"target": target, "previous": previous, "at": now.isoformat(), "resets": resets, "seen": seen}),
+    )
+
+
+def _read_arrival(state_dir):
+    try:
+        with open(_arrival_path(state_dir)) as handle:
+            pending = json.load(handle)
+        if isinstance(pending, dict) and all(isinstance(pending.get(k), str) for k in ("target", "previous", "at")):
+            pending["at"] = accounts.parse_time(pending["at"])
+            return pending
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
+def _clear_arrival(state_dir):
+    try:
+        os.remove(_arrival_path(state_dir))
+    except FileNotFoundError:
+        pass
+
+
+def _arrival_due(state_dir, config, now):
+    """Whether a swap's first reading is overdue. No timer: asked when grazr runs."""
+    if not config.arrival_wait:
+        return False
+    pending = _read_arrival(state_dir)
+    return pending is not None and now - pending["at"] >= timedelta(minutes=config.arrival_wait)
+
+
+def _note_arrival(state_dir, active, now, name):
+    """A reading past the left-behind check, on the account a swap moved to."""
+    pending = _read_arrival(state_dir)
+    if pending is not None and pending["target"] == active:
+        _clear_arrival(state_dir)
+        _log(state_dir, now, "%s arrived" % name)
+
+
+def _expire_arrival(runtime, now):
+    """Under the rotation lock: when the account a swap moved to has said nothing
+    for ARRIVAL_WAIT minutes, swap back to the one it left if that can take
+    over, and mark the target as needing a login. Returns the line, or None."""
+    paths, store, state_dir, config = runtime
+    pending = _read_arrival(state_dir)
+    if pending is None:
+        return None
+    active = claude.active_account(paths)
+    if active != pending["target"]:
+        _clear_arrival(state_dir)
+        return None
+    if not _arrival_due(state_dir, config, now):
+        return None
+    try:
+        recorded = os.stat(os.path.join(paths.accounts_dir, active + ".json")).st_mtime_ns
+    except OSError:
+        recorded = None
+    if pending.get("seen") is not None and recorded != pending["seen"]:
+        # Another pane's reading was recorded for it since the swap.
+        _note_arrival(state_dir, active, now, _name_of(accounts.load(paths, []), active))
+        return None
+    enrolled = _enrolled(runtime, [], now)
+    target, previous = pending["target"], next((e for e in enrolled if e.id == pending["previous"]), None)
+    waited = "%s did not arrive within %d minutes" % (_name_of(enrolled, target), config.arrival_wait)
+    why = "it is no longer enrolled"
+    if previous is not None:
+        try:
+            why = _unusable_reason(
+                store, previous.id, barred=_never_use(runtime),
+                needs_login={entry.id for entry in enrolled if entry.needs_login},
+            ) or core.eligible(
+                previous.snapshot, None,
+                core.thresholds_of(previous.id, config.thresholds, _per_account(config, enrolled)), now,
+            )
+        except RuntimeError as refusal:
+            return _arrival_failed(state_dir, now, waited, str(refusal))
+    if why is None:
+        try:
+            line = act_on(
+                ("rotate", previous.id), runtime, active, _latest_reading(paths, active), enrolled, now,
+                arrival=False,
+            )
+        except RuntimeError as refusal:
+            return _arrival_failed(state_dir, now, waited, str(refusal))
+        text = "%s, so grazr swapped back to %s and marked %s as needing a login" % (
+            waited, previous.name, _name_of(enrolled, target)
+        )
+    else:
+        text = "%s, and %s cannot take over (%s), so grazr is staying and marked %s as needing a login" % (
+            waited, previous.name if previous else "the account it left", why, _name_of(enrolled, target)
+        )
+        _announce_once(state_dir, "arrival:%s" % target, "grazr: login did not arrive", text)
+    accounts.mark_needs_login(paths, target)
+    _clear_arrival(state_dir)
+    _log(state_dir, now, text)
+    return text
+
+
+def _arrival_failed(state_dir, now, waited, refusal):
+    """The swap back could not be made now. The record stays for the next run."""
+    text = "%s, but grazr could not swap back yet: %s" % (waited, refusal)
+    if not _logged_last(state_dir, text, within=True):
+        _log(state_dir, now, text)
+    return text
+
+
+def _enrolled(runtime, names, now):
+    """The enrolled accounts with fresh outside advice laid over them: it can only
+    flag an account `needs_login` or give it a newer reading, never clear a flag."""
+    paths, _, state_dir, config = runtime
+    loaded = accounts.load(paths, names)
+    advice, written, problem = accounts.read_hints(state_dir, now, config.hints_max_age)
+    _log_problem_once(state_dir, HINTS_NOTICE, problem)
+    if not advice:
+        return loaded
+    merged = []
+    for entry in loaded:
+        flag, reading = next(
+            (advice[key] for key in (entry.name.lower(), entry.id.lower()) if key in advice), (False, None)
+        )
+        snapshot = entry.snapshot
+        if reading is not None and written is not None:
+            try:
+                own = datetime.fromtimestamp(
+                    os.path.getmtime(os.path.join(paths.accounts_dir, entry.id + ".json")), timezone.utc
+                )
+            except OSError:
+                own = None
+            if own is not None and written > own:
+                snapshot = reading
+        merged.append(entry._replace(snapshot=snapshot, needs_login=entry.needs_login or flag))
+    return merged
 
 
 def _log_leftovers(state_dir, now, name, expired):
@@ -774,10 +954,12 @@ def decide(runtime=None):
         if not acquired:
             return 0
         active = claude.active_account(paths)
+        if _expire_arrival(runtime, now) is not None:
+            return 0
         limits = _latest_reading(paths, active)
         if limits is None:
             return 0
-        enrolled = accounts.load(paths, config.accounts)
+        enrolled = _enrolled(runtime, config.accounts, now)
         per_account = _per_account(config, enrolled)
         barred = _never_use(runtime)
         skips, forced = [], False
@@ -850,7 +1032,7 @@ def decide(runtime=None):
     return 0
 
 
-def _unusable_reason(store, identifier, lenient=False, barred=()):
+def _unusable_reason(store, identifier, lenient=False, barred=(), needs_login=()):
     """Why this account cannot be swapped onto, from local facts, or None: the
     one `core.eligible` answer for its login and the never-use list. A missing
     saved login is no use either; an unreadable keychain still raises.
@@ -864,7 +1046,10 @@ def _unusable_reason(store, identifier, lenient=False, barred=()):
         login = "its saved login is missing"
     else:
         login = None if lenient else claude.unusable_login(blob)
-    return core.eligible(None, login, {}, datetime.now(timezone.utc), barred=identifier in barred)
+    return core.eligible(
+        None, login, {}, datetime.now(timezone.utc),
+        barred=identifier in barred, needs_login=identifier in needs_login,
+    )
 
 
 def _log_problem_once(state_dir, key, problem):
@@ -903,13 +1088,16 @@ def _without_unusable(store, candidates, choose, finishing=None, barred=()):
     each read is a keychain call and most messages pick nobody. Returns the
     decision and the (id, reason) of each account passed over."""
     skipped = []
+    flagged = {entry.id for entry in candidates if entry.needs_login}
     while True:
         decision = choose(candidates)
         target = decision[1] if isinstance(decision, tuple) and decision[0] == "rotate" else None
         if target is None:
             return decision, skipped
         # An interrupted swap to this account only needs its identity written.
-        reason = _unusable_reason(store, target, lenient=target == finishing, barred=barred)
+        reason = _unusable_reason(
+            store, target, lenient=target == finishing, barred=barred, needs_login=flagged
+        )
         if reason is None:
             return decision, skipped
         skipped.append((target, reason))
@@ -920,6 +1108,8 @@ def _skip_note(enrolled, identifier, reason, verb="Skipped"):
     name = _name_of(enrolled, identifier)
     if reason.startswith("never-use"):
         return "%s %s: it is on the never-use list" % (verb, name)
+    if reason.startswith("needs-login"):
+        return "%s %s: its login did not arrive or was reported dead; log it in again with enrol" % (verb, name)
     return "%s %s: %s; log it in again with enrol" % (verb, name, reason.partition(": ")[2] or reason)
 
 
@@ -1260,10 +1450,14 @@ def swap(runtime=None, target=None, order="first"):
         active = claude.active_account(paths)
         if active is None:
             return _refuse_swap("Not logged in, nothing to swap from")
+        expired = _expire_arrival(runtime, now)
+        if expired is not None:
+            print("grazr: %s. Press the key again if you still want to move" % expired)
+            return 0
         limits = _latest_reading(paths, active)
         skips = []
         if target is not None:
-            enrolled = accounts.load(paths, [])
+            enrolled = _enrolled(runtime, [], now)
             next_id = next(
                 (entry.id for entry in enrolled if target in (entry.name, entry.id)), None
             )
@@ -1276,6 +1470,7 @@ def swap(runtime=None, target=None, order="first"):
                 reason = _unusable_reason(
                     store, chosen.id, lenient=chosen.id == claude.pending_swap_target(paths, active),
                     barred=_never_use(runtime),
+                    needs_login={entry.id for entry in enrolled if entry.needs_login},
                 )
             except RuntimeError as refusal:
                 return _refuse_swap(str(refusal))
@@ -1293,7 +1488,7 @@ def swap(runtime=None, target=None, order="first"):
                     ))
                 )
         else:
-            enrolled = accounts.load(paths, config.accounts)
+            enrolled = _enrolled(runtime, config.accounts, now)
             try:
                 chosen, skipped = _without_unusable(
                     store, enrolled,
@@ -1310,6 +1505,12 @@ def swap(runtime=None, target=None, order="first"):
                 return _refuse_swap(str(refusal))
             next_id = chosen[1]
             skips = [_skip_note(enrolled, identifier, reason) for identifier, reason in skipped]
+            if next_id is None:
+                # Left out of the choice before it was made, so not in `skipped`.
+                skips += [
+                    _skip_note(enrolled, entry.id, "needs-login")
+                    for entry in enrolled if entry.needs_login and entry.id != active
+                ]
             if next_id is None and skips:
                 return _refuse_swap("Nothing to swap to. %s" % "; ".join(skips))
         if next_id is None:
@@ -1372,6 +1573,8 @@ def status(runtime=None):
     for account in enrolled:
         marker = "*" if account.id == active else " "
         parked = "parked" if accounts.has_parked_credential(store, account.id) else "NO CREDENTIAL"
+        if account.needs_login:
+            parked = "NEEDS LOGIN"
         own = core.thresholds_of(account.id, config.thresholds, per_account)
         print("%s %-16s %-14s %s%s" % (
             marker, account.name, parked, _describe(account.snapshot),
