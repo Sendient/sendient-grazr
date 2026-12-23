@@ -6089,7 +6089,7 @@ class HintsFileTests(EnrolledPairFixture):
             "accounts": {"personal": {"needs_login": True}} if accounts is None else accounts,
         }
         document.update(overrides)
-        with open(os.path.join(self.state_dir, "oracle-hints.json"), "w") as handle:
+        with open(os.path.join(self.state_dir, "advice.json"), "w") as handle:
             json.dump(document, handle)
 
     log = ArrivalCheckTests.log
@@ -6147,7 +6147,7 @@ class HintsFileTests(EnrolledPairFixture):
         self.assertEqual((code, self.rotations), (1, []))
 
     def test_advice_that_cannot_be_trusted_is_ignored_whole_and_logged_once(self):
-        path = os.path.join(self.state_dir, "oracle-hints.json")
+        path = os.path.join(self.state_dir, "advice.json")
         old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
 
         def text(content):

@@ -175,7 +175,7 @@ def mark_needs_login(paths, identifier):
     write(paths, identifier, account)
 
 
-HINTS_FILE = "oracle-hints.json"
+HINTS_FILE = "advice.json"
 HINTS_MAX_BYTES = 64 * 1024
 
 

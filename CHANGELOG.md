@@ -23,7 +23,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   can take over, and marks the new one as needing a login until it is enrolled
   again. A login revoked on the server looks valid on disk, so silence is the
   only sign.
-- `oracle-hints.json` in the state directory: advice from a separate usage
+- `advice.json` in the state directory: advice from an outside
   monitor, only ever read (`needs_login` flags and newer readings). A file that
   is old (`HINTS_MAX_AGE`, default 30 minutes), too large, malformed or
   unreadable is ignored whole and logged once. The format is in the README.
