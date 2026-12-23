@@ -7,7 +7,7 @@ the file, its name and the parked snapshot are grazr's own.
 import json
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import atomic
 import core
@@ -65,6 +65,7 @@ def load(paths, names):
             id=identifier,
             name=stored.get("name", identifier),
             snapshot=snapshot_from_json(stored.get("snapshot")),
+            needs_login=stored.get("needs_login") is True,
         )
     if not names:
         return [by_name[name] for name in sorted(by_name)]
@@ -161,6 +162,62 @@ def mark_first_reading_due(paths, identifier, due=True):
     else:
         account.pop("first_reading_due", None)
     write(paths, identifier, account)
+
+
+def mark_needs_login(paths, identifier):
+    """grazr's own mark: this login did not arrive. Enrolling the account again
+    writes its file afresh, which clears it."""
+    try:
+        account = read(paths, identifier)
+    except (OSError, ValueError):
+        return
+    account["needs_login"] = True
+    write(paths, identifier, account)
+
+
+HINTS_FILE = "oracle-hints.json"
+HINTS_MAX_BYTES = 64 * 1024
+
+
+def read_hints(state_dir, now, max_age_minutes):
+    """Advice an outside monitor may leave in the state directory, as (advice,
+    written, problem). grazr never writes it and trusts none of it: only
+    `needs_login` flags and status-line-shaped readings, by lower-cased account
+    name or id, are kept. A file that is old, too large, malformed, of another
+    version or unreadable is ignored whole, with a problem to log. A missing
+    file is no problem."""
+    path = os.path.join(state_dir, HINTS_FILE)
+    try:
+        modified = datetime.fromtimestamp(os.path.getmtime(path), timezone.utc)
+        with open(path, "rb") as handle:
+            raw = handle.read(HINTS_MAX_BYTES + 1)
+    except FileNotFoundError:
+        return {}, None, None
+    except OSError:
+        return {}, None, "The advice file %s cannot be read, so it is ignored" % path
+    ignored = "The advice file %s is %%s, so it is ignored" % path
+    if len(raw) > HINTS_MAX_BYTES:
+        return {}, None, ignored % "too large"
+    try:
+        document = json.loads(raw.decode())
+        if document["version"] != 1 or isinstance(document["version"], bool):
+            return {}, None, ignored % "of an unknown version"
+        written = parse_time(document["written_at"])
+        entries = document["accounts"]
+        if written is None or not isinstance(entries, dict):
+            raise ValueError("shape")
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return {}, None, ignored % "malformed"
+    if now - min(written, modified) > timedelta(minutes=max_age_minutes):
+        return {}, None, ignored % "older than %d minutes" % max_age_minutes
+    kept = {}
+    for name, entry in entries.items():
+        if not isinstance(name, str) or not isinstance(entry, dict):
+            continue
+        flag = entry.get("needs_login") is True
+        reading = snapshot_from_json(entry.get("reading")) if isinstance(entry.get("reading"), list) else None
+        kept[name.strip().lower()] = (flag, reading)
+    return kept, min(written, modified), None
 
 
 def first_reading_due(paths, identifier):

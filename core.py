@@ -1,7 +1,9 @@
 from collections import namedtuple
 
 Limit = namedtuple("Limit", "kind scope group remaining resets_at")
-Account = namedtuple("Account", "id name snapshot")
+# `needs_login` marks an account whose login is known to be dead on the server,
+# by grazr's own arrival check or by advice it was handed.
+Account = namedtuple("Account", "id name snapshot needs_login", defaults=(False,))
 
 # Once every account is below the thresholds, another one must be this much
 # better off before it is worth a swap, or two low accounts would trade places
@@ -137,7 +139,9 @@ def decide(
     # below its thresholds by now, so one with a floor of its own is never
     # moved into, and an active one below its floor is left whatever the
     # margin: an account without a reserve is drained before one with it.
-    drainable = [entry for entry in others if not _keeps_floor(entry.id, thresholds, per_account)]
+    drainable = [
+        entry for entry in others if not entry.needs_login and not _keeps_floor(entry.id, thresholds, per_account)
+    ]
     if not drainable:
         return "exhausted"
     best = max(drainable, key=lambda entry: _worst_window(entry.snapshot, now, thresholds))
@@ -179,7 +183,7 @@ def expiring_sooner(limits, active, accounts, now, thresholds, per_account=None,
     ends = min(limit.resets_at for limit in weeks)
     fresh = any(limit.remaining >= FRESH for limit in weeks)
     for candidate in accounts:
-        if candidate.id == active or not isinstance(candidate.snapshot, list):
+        if candidate.id == active or candidate.needs_login or not isinstance(candidate.snapshot, list):
             continue
         own = thresholds_of(candidate.id, thresholds, per_account)
         if not _has_headroom(candidate.snapshot, now, own):
@@ -235,7 +239,8 @@ def next_account(active, accounts, now, thresholds, per_account=None):
     for candidate in accounts:
         if candidate.id == active:
             continue
-        if eligible(candidate.snapshot, None, thresholds_of(candidate.id, thresholds, per_account), now) is None:
+        own = thresholds_of(candidate.id, thresholds, per_account)
+        if eligible(candidate.snapshot, None, own, now, needs_login=candidate.needs_login) is None:
             return candidate.id
     return None
 

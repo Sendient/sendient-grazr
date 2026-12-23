@@ -5927,6 +5927,259 @@ class EthosGuardTests(EnrolledPairFixture):
             self.assertTrue(path.startswith(allowed), path)
 
 
+class ArrivalCheckTests(EnrolledPairFixture):
+    """A swap is proved by the first reading from the account it moved to. A
+    login revoked on the server says nothing, so silence is swapped back."""
+
+    def setUp(self):
+        super().setUp()
+        self.work_resets = (datetime.now(timezone.utc) + timedelta(hours=4)).replace(second=0, microsecond=0)
+        self.personal_resets = self.work_resets + timedelta(hours=1)
+        self.write_account_snapshot("uuid-work", remaining=60, resets_at=self.work_resets)
+        self.write_account_snapshot("uuid-personal", remaining=80, resets_at=self.personal_resets)
+
+    def pending_path(self):
+        return os.path.join(self.state_dir, "arrival-pending")
+
+    def pending(self):
+        with open(self.pending_path()) as handle:
+            return json.load(handle)
+
+    def swapped(self, age_minutes=0):
+        """Work to personal, as it stands `age_minutes` later, personal live."""
+        self.invoke(grazr.swap)
+        pending = self.pending()
+        pending["at"] = (datetime.now(timezone.utc) - timedelta(minutes=age_minutes)).isoformat()
+        with open(self.pending_path(), "w") as handle:
+            json.dump(pending, handle)
+        self.write_login("uuid-personal")
+        self.rotations.clear()
+        self.notices.clear()
+
+    def log(self):
+        with open(os.path.join(self.state_dir, "grazr.log")) as handle:
+            return handle.read()
+
+    def personal(self):
+        with open(os.path.join(self.state_dir, "accounts", "uuid-personal.json")) as handle:
+            return json.load(handle)
+
+    def statusline(self, resets_at, detach=lambda: None):
+        payload = json.dumps({"rate_limits": {"five_hour": {
+            "used_percentage": 10, "resets_at": int(resets_at.timestamp()),
+        }}})
+        return self.invoke(lambda runtime: grazr.statusline(runtime, payload, detach=detach))
+
+    def test_a_swap_leaves_what_it_needs_to_tell_whether_the_account_arrived(self):
+        self.invoke(grazr.swap)
+
+        pending = self.pending()
+        self.assertEqual((pending["target"], pending["previous"]), ("uuid-personal", "uuid-work"))
+        self.assertEqual(pending["resets"], [self.personal_resets.isoformat()])
+
+    def test_a_reading_that_is_not_the_old_accounts_is_the_new_one_arriving(self):
+        self.swapped()
+        self.statusline(self.work_resets)
+        self.assertTrue(os.path.exists(self.pending_path()), "the old account's own windows are a leftover")
+
+        self.statusline(self.personal_resets)
+
+        self.assertFalse(os.path.exists(self.pending_path()))
+        self.assertIn("personal arrived", self.log())
+
+    def test_silence_past_the_wait_swaps_back_and_marks_the_target(self):
+        self.swapped(age_minutes=11)
+
+        self.invoke(grazr.decide)
+
+        self.assertEqual(self.rotations[0][2:4], ("uuid-personal", "uuid-work"))
+        self.assertTrue(self.personal()["needs_login"])
+        self.assertFalse(os.path.exists(self.pending_path()), "a swap back is not itself checked")
+        self.assertEqual(self.log().count("did not arrive within 10 minutes"), 1)
+
+    def test_a_previous_account_that_cannot_take_over_is_stayed_on_and_the_target_marked(self):
+        self.swapped(age_minutes=11)
+        self.write_account_snapshot("uuid-work", remaining=0, resets_at=self.work_resets)
+
+        self.invoke(grazr.decide)
+
+        self.assertEqual(self.rotations, [])
+        self.assertTrue(self.personal()["needs_login"])
+        self.assertIn("cannot take over", self.log())
+        self.assertEqual(len(self.notices), 1)
+
+    def test_a_status_line_with_no_limits_triggers_the_swap_back_once_the_wait_is_over(self):
+        self.swapped(age_minutes=11)
+        triggered = []
+
+        self.invoke(lambda runtime: grazr.statusline(runtime, "{}", detach=lambda: triggered.append(1)))
+
+        self.assertEqual(triggered, [1])
+
+    def test_a_key_press_past_the_wait_swaps_back_first(self):
+        self.swapped(age_minutes=11)
+
+        code, printed = self.invoke(grazr.swap)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(self.rotations[0][2:4], ("uuid-personal", "uuid-work"))
+        self.assertIn("did not arrive", printed)
+
+    def test_a_needs_login_mark_makes_the_account_ineligible_until_it_is_enrolled_again(self):
+        self.swapped(age_minutes=11)
+        self.invoke(grazr.decide)
+        self.write_login("uuid-work")
+        self.rotations.clear()
+
+        code, printed = self.invoke(grazr.swap)
+
+        self.assertEqual((code, self.rotations), (1, []))
+        self.assertIn("its login did not arrive", printed)
+        runtime = self.runtime()
+        with mock.patch.object(accounts, "account_id", lambda value: value):
+            self.write_login("uuid-personal")
+            claude.enrol(runtime.paths, FakeStore(live=_login()), "personal")
+        self.assertNotIn("needs_login", self.personal())
+
+    def test_a_wait_of_zero_turns_the_check_off(self):
+        self.write_config('ACCOUNTS="work personal"\\nARRIVAL_WAIT=0\\n')
+
+        self.invoke(grazr.swap)
+
+        self.assertFalse(os.path.exists(self.pending_path()))
+
+    def test_the_wait_is_a_whole_number_of_minutes_from_zero_to_120(self):
+        for text in ("-1", "121", "x"):
+            with self.subTest(text=text):
+                self.write_config('ARRIVAL_WAIT=%s\\n' % text)
+                with self.assertRaises(ValueError):
+                    grazr.load_config(os.path.join(self.state_dir, "config.env"))
+        self.write_config("")
+        self.assertEqual(grazr.load_config(os.path.join(self.state_dir, "config.env")).arrival_wait, 10)
+
+
+class HintsFileTests(EnrolledPairFixture):
+    """An outside monitor may advise through a file grazr only reads."""
+
+    def hints(self, accounts=None, **overrides):
+        document = {
+            "version": 1,
+            "written_at": datetime.now(timezone.utc).isoformat(),
+            "accounts": {"personal": {"needs_login": True}} if accounts is None else accounts,
+        }
+        document.update(overrides)
+        with open(os.path.join(self.state_dir, "oracle-hints.json"), "w") as handle:
+            json.dump(document, handle)
+
+    log = ArrivalCheckTests.log
+
+    def read(self, minutes=30):
+        return accounts.read_hints(self.state_dir, datetime.now(timezone.utc), minutes)
+
+    def test_the_parser_keeps_names_flags_and_readings_only(self):
+        reading = [{"kind": "session", "scope": None, "group": "session", "remaining": 5,
+                    "resets_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()}]
+        self.hints({"Personal": {"needs_login": True, "reading": reading, "token": "sk-secret", "x": {"y": 1}}})
+
+        advice, written, problem = self.read()
+
+        self.assertIsNone(problem)
+        self.assertEqual(list(advice), ["personal"])
+        flag, kept = advice["personal"]
+        self.assertTrue(flag)
+        self.assertEqual(kept[0].remaining, 5)
+        self.assertNotIn("sk-secret", repr((advice, written)))
+
+    def test_a_needs_login_flag_makes_the_account_ineligible(self):
+        self.hints()
+
+        code, printed = self.invoke(grazr.swap)
+
+        self.assertEqual((code, self.rotations), (1, []))
+        self.assertIn("Nothing to swap to", printed)
+
+    def test_a_flag_set_to_false_never_clears_one_grazr_set(self):
+        accounts.mark_needs_login(self.runtime().paths, "uuid-personal")
+        self.hints({"personal": {"needs_login": False}})
+
+        code, _ = self.invoke(grazr.swap)
+
+        self.assertEqual((code, self.rotations), (1, []))
+
+    def low_reading(self):
+        return [{"kind": "session", "scope": None, "group": "session", "remaining": 1,
+                 "resets_at": (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat()}]
+
+    def test_a_reading_is_used_only_when_newer_than_the_accounts_own(self):
+        self.hints({"personal": {"reading": self.low_reading()}})
+        path = os.path.join(self.state_dir, "accounts", "uuid-personal.json")
+        later = time.time() + 3600
+        os.utime(path, (later, later))
+        code, _ = self.invoke(grazr.swap)
+        self.assertEqual((code, len(self.rotations)), (0, 1), "its own record is newer, so the advice is not used")
+        self.rotations.clear()
+        earlier = time.time() - 3600
+        os.utime(path, (earlier, earlier))
+
+        code, _ = self.invoke(grazr.swap)
+
+        self.assertEqual((code, self.rotations), (1, []))
+
+    def test_advice_that_cannot_be_trusted_is_ignored_whole_and_logged_once(self):
+        path = os.path.join(self.state_dir, "oracle-hints.json")
+        old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+
+        def text(content):
+            with open(path, "w") as handle:
+                handle.write(content)
+
+        cases = {
+            "old": lambda: self.hints(written_at=old),
+            "version": lambda: self.hints(version=2),
+            "malformed": lambda: text("{not json"),
+            "large": lambda: text(" " * 70000),
+            "unreadable": lambda: os.mkdir(path),
+        }
+        for name, write in cases.items():
+            with self.subTest(case=name):
+                for leftover in ("notices.json", "grazr.log"):
+                    if os.path.exists(os.path.join(self.state_dir, leftover)):
+                        os.remove(os.path.join(self.state_dir, leftover))
+                if os.path.isdir(path):
+                    os.rmdir(path)
+                elif os.path.exists(path):
+                    os.remove(path)
+                write()
+                codes = []
+                for _ in range(2):
+                    self.write_login()
+                    codes.append(self.invoke(grazr.swap)[0])
+
+                self.assertEqual(codes, [0, 0], "ignored whole: the flag on personal changed nothing")
+                self.assertEqual(self.log().count("so it is ignored"), 1)
+
+    def test_a_decision_is_the_same_with_the_file_absent_or_ignored(self):
+        outcomes = []
+        for write in (lambda: None, lambda: self.hints(version=9)):
+            self.rotations.clear()
+            write()
+            self.write_account_snapshot("uuid-work", remaining=1)
+            self.write_below_readings(2)
+            self.invoke(grazr.decide)
+            outcomes.append([rotation[2:4] for rotation in self.rotations])
+
+        self.assertEqual(outcomes[0], outcomes[1])
+        self.assertEqual(outcomes[0], [("uuid-work", "uuid-personal")])
+
+    def test_advice_about_the_active_account_triggers_nothing(self):
+        self.hints({"work": {"needs_login": True, "reading": self.low_reading()}})
+        self.write_account_snapshot("uuid-work", remaining=90)
+
+        self.invoke(grazr.decide)
+
+        self.assertEqual(self.rotations, [])
+
+
 class ReserveEndsWithTheWeekTest(unittest.TestCase):
     NOW = datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
 
