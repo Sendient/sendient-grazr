@@ -6111,6 +6111,18 @@ class HintsFileTests(EnrolledPairFixture):
         self.assertEqual(kept[0].remaining, 5)
         self.assertNotIn("sk-secret", repr((advice, written)))
 
+    def test_a_file_under_any_other_name_is_ignored(self):
+        nothing = self.read()
+        for other in ("hints.json", "advice-old.json"):
+            with open(os.path.join(self.state_dir, other), "w") as handle:
+                json.dump({"version": 1, "written_at": datetime.now(timezone.utc).isoformat(),
+                           "accounts": {"personal": {"needs_login": True}}}, handle)
+
+        self.assertEqual(self.read(), nothing)
+        self.assertEqual(nothing[0], {})
+        code, printed = self.invoke(grazr.swap)
+        self.assertNotIn("Nothing to swap to", printed)
+
     def test_a_needs_login_flag_makes_the_account_ineligible(self):
         self.hints()
 
