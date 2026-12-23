@@ -1094,7 +1094,7 @@ def main(argv):
 def _dispatch(argv):
     entry_points = {
         "statusline": statusline, "decide": decide, "install": install, "uninstall": uninstall,
-        "status": status, "enrol": enrol, "swap": swap, "tag": tag,
+        "status": status, "enrol": enrol, "swap": swap, "swap_next": swap_next, "tag": tag,
     }
     command = argv[1] if len(argv) > 1 else ""
     if command == "swap" and len(argv) == 3:
@@ -1167,13 +1167,22 @@ def _shim_command(state_dir):
     )
 
 
-def swap(runtime=None, target=None):
+def swap_next(runtime=None):
+    """The round-robin key: the next account after the active one in ACCOUNTS
+    order, wrapping round, so repeated presses visit every eligible account."""
+    return swap(runtime, order="next")
+
+
+def swap(runtime=None, target=None, order="first"):
     """A swap the user asked for, from a Herdr key. The active account's
     headroom is not consulted, and ENABLED gates the status line only.
 
     `target` names the account to move to, by name or id. Any enrolled
     account can be named, in ACCOUNTS or not. One below its thresholds is
-    refused, like the key does: the next reading would move off it again."""
+    refused, like the key does: the next reading would move off it again.
+
+    `order` is "first" for the first account in ACCOUNTS with headroom, or
+    "next" for the next one after the active account, wrapping round."""
     runtime = runtime or _runtime()
     paths, store, state_dir, config = runtime
     now = datetime.now(timezone.utc)
@@ -1221,7 +1230,7 @@ def swap(runtime=None, target=None):
                     store, enrolled,
                     lambda candidates: (
                         "rotate",
-                        core.next_account(
+                        (core.next_in_order if order == "next" else core.next_account)(
                             active, candidates, now, config.thresholds, _per_account(config, enrolled)
                         ),
                     ),

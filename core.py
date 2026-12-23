@@ -210,6 +210,16 @@ def next_account(active, accounts, now, thresholds, per_account=None):
     return None
 
 
+def next_in_order(active, accounts, now, thresholds, per_account=None):
+    """The next account after `active` in `accounts` order, wrapping round,
+    that is fit to take over, or None. Eligibility is `next_account`'s: only
+    the starting point differs. An active account not in `accounts` starts
+    from the first entry."""
+    ids = [entry.id for entry in accounts]
+    start = ids.index(active) + 1 if active in ids else 0
+    return next_account(active, accounts[start:] + accounts[:start], now, thresholds, per_account)
+
+
 def shortfall(limits, now, thresholds):
     """The first live window below its threshold, or None."""
     return next(

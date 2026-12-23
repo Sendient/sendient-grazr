@@ -20,6 +20,13 @@ contexts = ["global", "workspace"]
 command = ["python3", "grazr.py", "swap"]
 
 [[actions]]
+id = "swap_next"
+title = "grazr: swap round-robin to the next account"
+description = "Move to the next account after the active one in ACCOUNTS order, wrapping round, so repeated presses visit every account with headroom"
+contexts = ["global", "workspace"]
+command = ["python3", "grazr.py", "swap_next"]
+
+[[actions]]
 id = "install"
 title = "grazr: connect to Claude's status line"
 description = "Put grazr into Claude's status line, keeping the one you have, so it sees every message's usage"

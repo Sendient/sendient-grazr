@@ -299,6 +299,22 @@ automatic path. If every other account is spent, the key swaps nothing and says
 so in a toast, naming the account that frees up first and the window you are
 waiting on, and in `herdr plugin log`.
 
+`wazum.grazr.swap` always takes the first account with headroom, so with
+three or more accounts it trades the first two back and forth. To walk through
+every account instead, bind the round-robin action, which moves to the next
+account after the active one in `ACCOUNTS` order, wrapping round, with the same
+checks and toast:
+
+```toml
+[[keys.command]]
+key = "prefix+shift+n"
+type = "plugin_action"
+command = "wazum.grazr.swap_next"
+description = "grazr: swap to the next account"
+```
+
+Outside Herdr it is `python3 grazr.py swap_next`.
+
 To move to one account in particular, name it. Outside Herdr, hand it the
 directories Herdr would, as the status line does:
 
