@@ -1145,7 +1145,7 @@ def main(argv):
 def _dispatch(argv):
     entry_points = {
         "statusline": statusline, "decide": decide, "install": install, "uninstall": uninstall,
-        "status": status, "enrol": enrol, "swap": swap, "swap_next": swap_next, "tag": tag,
+        "status": status, "enrol": enrol, "swap": swap, "swap_next": swap_next, "repair-label": repair_label, "tag": tag,
     }
     command = argv[1] if len(argv) > 1 else ""
     if command == "swap" and len(argv) == 3:
@@ -1216,6 +1216,23 @@ def _shim_command(state_dir):
         shlex.quote(os.path.dirname(_config_path())),
         shlex.quote(os.path.abspath(__file__)),
     )
+
+
+def repair_label(runtime=None):
+    """Make the label in ~/.claude.json name the account the live login is, when
+    exactly one enrolled account matches it. A command you run, never automatic:
+    swaps keep refusing on a mismatch until you do."""
+    paths, store, state_dir, _ = runtime or _runtime()
+    with _rotation_lock(state_dir) as acquired:
+        if not acquired:
+            print("grazr: Busy rotating already, try again in a moment")
+            return 1
+        changed, message = claude.repair_label(paths, store)
+    print(message if message.startswith("Nothing") else "grazr: %s" % message)
+    if changed:
+        _clear_mismatch_notices(state_dir)
+        _log(state_dir, datetime.now(timezone.utc), message)
+    return 0 if changed or message.startswith("Nothing") else 1
 
 
 def swap_next(runtime=None):
