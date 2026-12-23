@@ -196,6 +196,38 @@ def expiring_sooner(limits, active, accounts, now, thresholds, per_account=None,
     return None
 
 
+def eligible(snapshot, login_reason, thresholds, now, barred=False, needs_login=False):
+    """Why an account may not be swapped onto, or None when it may. Local
+    facts only: the last reading, the stored login's own state and the marks
+    grazr keeps. `login_reason` says why the stored login is no use, or is None.
+    An expired access token is no reason: the agent refreshes it on arrival.
+
+    The reason starts with one of `never-use`, `no-login`, `refresh-expired`,
+    `needs-login`, `no-reading` or `window-low`, so callers can tell them
+    apart; a login reason and the earliest reset keep their detail after it."""
+    if barred:
+        return "never-use"
+    if login_reason:
+        code = "refresh-expired" if "refresh" in login_reason else "no-login"
+        return "%s: %s" % (code, login_reason)
+    if needs_login:
+        return "needs-login"
+    if snapshot is None:
+        return None
+    if not isinstance(snapshot, list) or not all(isinstance(entry, Limit) for entry in snapshot):
+        return "no-reading"
+    low = [
+        limit for limit in snapshot
+        if limit.group in thresholds
+        and limit.remaining < thresholds[limit.group]
+        and (limit.resets_at is None or limit.resets_at > now)
+    ]
+    if not low:
+        return None
+    resets = [limit.resets_at for limit in low if limit.resets_at]
+    return "window-low: resets %s" % min(resets).isoformat() if resets else "window-low"
+
+
 def next_account(active, accounts, now, thresholds, per_account=None):
     """The first account in preference order fit to take over, or None. Says
     nothing about whether the active one needs replacing. Each candidate is
@@ -203,9 +235,7 @@ def next_account(active, accounts, now, thresholds, per_account=None):
     for candidate in accounts:
         if candidate.id == active:
             continue
-        if candidate.snapshot is None or _has_headroom(
-            candidate.snapshot, now, thresholds_of(candidate.id, thresholds, per_account)
-        ):
+        if eligible(candidate.snapshot, None, thresholds_of(candidate.id, thresholds, per_account), now) is None:
             return candidate.id
     return None
 

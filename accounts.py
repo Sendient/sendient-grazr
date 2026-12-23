@@ -71,6 +71,53 @@ def load(paths, names):
     return [by_name[name] for name in names if name in by_name]
 
 
+def never_use_names(path, keys):
+    """The account names or emails an operator-kept file bars, and a problem
+    worth logging, or None. The file holds KEY=value lines; the named keys hold
+    comma or space separated names, lowercased here. A file that cannot be read
+    or lacks every named key bars nobody, so a missing list never stops a swap
+    by itself."""
+    try:
+        with open(path) as handle:
+            lines = handle.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return set(), "The never-use file %s cannot be read, so no account is barred" % path
+    names, found = set(), set()
+    for line in lines:
+        key, separator, value = line.strip().partition("=")
+        key = key.strip()
+        if not separator or key.startswith("#") or key not in keys:
+            continue
+        found.add(key)
+        names |= {item.lower() for item in value.split("#", 1)[0].strip().strip("\"'").replace(",", " ").split()}
+    missing = [key for key in keys if key not in found]
+    return names, ("The never-use file %s has no %s" % (path, ", ".join(missing)) if missing else None)
+
+
+def never_use_ids(paths, names):
+    """The enrolled accounts a never-use list bars. An account is barred when
+    any name it goes by (its file name, its id, its name, its email or the
+    login's email) is on the list."""
+    barred = set()
+    if not names:
+        return barred
+    for filename in sorted(os.listdir(paths.accounts_dir)):
+        if filename.startswith(".") or not filename.endswith(".json"):
+            continue
+        identifier = filename[: -len(".json")]
+        try:
+            stored = read(paths, identifier)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(stored, dict):
+            continue
+        oauth = stored.get("oauthAccount")
+        known = (identifier, stored.get("name"), stored.get("email"), oauth.get("emailAddress") if isinstance(oauth, dict) else None)
+        if names & {str(item).lower() for item in known if item}:
+            barred.add(identifier)
+    return barred
+
+
 def read(paths, identifier):
     with open(os.path.join(paths.accounts_dir, identifier + ".json")) as handle:
         return json.load(handle)

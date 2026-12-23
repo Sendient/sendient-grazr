@@ -425,6 +425,36 @@ login are told apart by `refreshTokenExpiresAt`, which they share across a
 refresh to within a few milliseconds; a second's difference is allowed. With
 no match, no such field, or two accounts matching equally, it swaps as before.
 
+Every way an account can be passed over comes from one local check, used by
+the automatic path, `swap`, `swap_next` and `swap <name>` alike, so they give
+the same reason. It reads only what is on the machine, makes no network call
+and never renews a token. The reasons are:
+
+- `no-login`: no saved login, or one with no tokens;
+- `refresh-expired`: the refresh token's own expiry has passed (an expired
+  access token is no reason: Claude refreshes it on its next request);
+- `window-low`: a window below its threshold that has not reset yet, with the
+  earliest reset. A window whose reset time has passed counts as reset;
+- `no-reading`: a reading that cannot be understood, which is never an error;
+- `never-use`: the account is on your never-use list (below).
+
+### A never-use list
+
+To keep an account out of rotation whatever its headroom, point *grazr* at a
+file you keep. It holds `KEY=value` lines, and the keys you name hold account
+names or emails (the name from `enrol`, the account's email, or its id),
+separated by commas or spaces:
+
+```sh
+NEVER_USE_FILE=~/path/to/file    # read-only; unset means nothing is barred
+NEVER_USE_KEYS="KEY_ONE KEY_TWO" # the keys in that file that list accounts
+```
+
+A barred account is never swapped onto, by the automatic path or any key
+(`swap`, `swap_next`, `swap <name>`), and `grazr.log` says it was skipped
+because it is on the never-use list. A file that cannot be read, or that lacks
+a named key, bars nobody and is logged once; it never stops a swap on its own.
+
 This cannot catch a login revoked on the server: it still looks valid on disk,
 and only Claude finds out when it tries to use it.
 

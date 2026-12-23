@@ -5072,6 +5072,167 @@ class UnusableLoginTest(unittest.TestCase):
         self.assertNotIn("SECRETTOKEN", reason)
 
 
+class EligibilityTests(unittest.TestCase):
+    """`core.eligible`: one local answer to "may this account be swapped onto"."""
+
+    def check(self, snapshot=None, login_reason=None, **flags):
+        return core.eligible(snapshot, login_reason, THRESHOLDS, NOW, **flags)
+
+    def test_an_account_with_no_reading_and_a_usable_login_is_eligible(self):
+        self.assertIsNone(self.check())
+
+    def test_never_use(self):
+        self.assertEqual(self.check(barred=True), "never-use")
+
+    def test_no_login(self):
+        self.assertTrue(self.check(login_reason="its saved login is missing").startswith("no-login"))
+
+    def test_refresh_expired(self):
+        self.assertTrue(self.check(login_reason="its refresh lapsed on 2026-12-01").startswith("refresh-expired"))
+
+    def test_window_low_names_the_earliest_reset(self):
+        snapshot = [limit(group="session", remaining=1, resets_at=LATER), limit(group="weekly", remaining=1, resets_at=SOONER)]
+
+        self.assertEqual(self.check(snapshot), "window-low: resets %s" % SOONER.isoformat())
+
+    def test_a_malformed_snapshot_is_no_reading_not_an_error(self):
+        for snapshot in ("garbage", [("session", 1)], {"session": 1}):
+            with self.subTest(snapshot=snapshot):
+                self.assertEqual(self.check(snapshot), "no-reading")
+
+    def test_needs_login(self):
+        self.assertEqual(self.check(needs_login=True), "needs-login")
+
+    def test_a_low_window_that_has_reset_is_not_low(self):
+        stale = [limit(group="session", remaining=1, resets_at=EARLIER)]
+
+        self.assertIsNone(self.check(stale))
+
+    def test_an_expired_access_token_with_a_valid_refresh_is_eligible(self):
+        blob = _login(expiresAt=(time.time() - 3600) * 1000)
+
+        self.assertIsNone(self.check(login_reason=claude.unusable_login(blob)))
+
+    def test_core_imports_only_the_standard_library_without_network_or_processes(self):
+        import ast
+
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "core.py")) as handle:
+            tree = ast.parse(handle.read())
+        imported = {
+            (node.module if isinstance(node, ast.ImportFrom) else alias.name).split(".")[0]
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+            for alias in (getattr(node, "names", None) or [None])
+        }
+
+        self.assertEqual(imported, {"collections"})
+
+
+class NeverUseTests(EnrolledPairFixture):
+    """A barred account stays barred for the automatic path and for every key."""
+
+    def setUp(self):
+        super().setUp()
+        self.list_path = os.path.join(self.directory, "barred.env")
+        self.bar("personal")
+
+    def bar(self, names, key="BARRED"):
+        with open(self.list_path, "w") as handle:
+            handle.write("OTHER=ignored\n%s=%s\n" % (key, names))
+        self.write_config(
+            'ACCOUNTS="work personal"\nNEVER_USE_FILE="%s"\nNEVER_USE_KEYS="BARRED"\n' % self.list_path
+        )
+
+    def logged(self):
+        with open(os.path.join(self.state_dir, "grazr.log")) as handle:
+            return handle.read()
+
+    def test_the_automatic_path_does_not_swap_onto_a_barred_account(self):
+        self.write_account_snapshot("uuid-work", remaining=1)
+        self.write_below_readings(2)
+
+        self.invoke(grazr.decide)
+
+        self.assertEqual(self.rotations, [])
+        self.assertIn("Skipped personal: it is on the never-use list", self.logged())
+
+    def test_swap_refuses_a_barred_account(self):
+        code, printed = self.invoke(grazr.swap)
+
+        self.assertEqual((code, self.rotations), (1, []))
+        self.assertIn("it is on the never-use list", printed)
+
+    def test_swap_next_refuses_a_barred_account(self):
+        code, printed = self.invoke(grazr.swap_next)
+
+        self.assertEqual((code, self.rotations), (1, []))
+        self.assertIn("it is on the never-use list", printed)
+
+    def test_a_named_swap_refuses_a_barred_account(self):
+        code, printed = self.invoke(lambda runtime: grazr.swap(runtime, "personal"))
+
+        self.assertEqual((code, self.rotations), (1, []))
+        self.assertIn("it is on the never-use list", printed)
+
+    def test_a_barred_account_is_matched_by_email_and_id_too(self):
+        for name in ("Personal@Example.com", "uuid-personal"):
+            with self.subTest(name=name):
+                with open(os.path.join(self.state_dir, "accounts", "uuid-personal.json"), "w") as f:
+                    json.dump({"name": "personal", "email": "personal@example.com",
+                               "oauthAccount": {"accountUuid": "uuid-personal"}}, f)
+                self.bar("other@example.com, %s" % name)
+
+                code, _ = self.invoke(grazr.swap)
+
+                self.assertEqual((code, self.rotations), (1, []))
+
+    def test_an_account_not_on_the_list_is_still_swapped_to(self):
+        self.bar("somebody-else")
+
+        code, _ = self.invoke(grazr.swap)
+
+        self.assertEqual((code, len(self.rotations)), (0, 1))
+
+    def test_a_missing_file_bars_nobody_and_is_logged_once(self):
+        os.remove(self.list_path)
+
+        for _ in range(2):
+            code, _ = self.invoke(grazr.swap)
+            self.assertEqual(code, 0)
+            self.rotations.clear()
+            self.write_login()
+
+        self.assertEqual(self.logged().count("cannot be read"), 1)
+
+    def test_an_absent_key_bars_nobody_and_is_logged(self):
+        self.bar("personal", key="ANOTHER")
+
+        code, _ = self.invoke(grazr.swap)
+
+        self.assertEqual((code, len(self.rotations)), (0, 1))
+        self.assertIn("has no BARRED", self.logged())
+
+    def test_with_no_file_configured_behaviour_is_unchanged(self):
+        self.write_config('ACCOUNTS="work personal"\n')
+
+        code, _ = self.invoke(grazr.swap)
+
+        self.assertEqual((code, len(self.rotations)), (0, 1))
+
+    def test_the_three_entry_points_give_one_reason_for_a_signed_out_account(self):
+        self.write_config('ACCOUNTS="work personal"\n')
+        del self.parked["uuid-personal"]
+        self.write_account_snapshot("uuid-work", remaining=1)
+        self.write_below_readings(2)
+
+        self.invoke(grazr.decide)
+        _, auto = self.invoke(grazr.swap)
+        _, named = self.invoke(lambda runtime: grazr.swap(runtime, "personal"))
+
+        for text in (self.logged(), auto, named):
+            self.assertIn("personal: its saved login is missing", text)
+
+
 class SkipDeadLoginTest(EnrolledPairFixture):
     """Choosing the next account looks at the parked login of the one it is
     about to pick, and only that one."""

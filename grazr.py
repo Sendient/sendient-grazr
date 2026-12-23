@@ -34,13 +34,14 @@ import stores
 # threshold a parked account needs before going back for its week is worth a swap.
 Config = namedtuple(
     "Config",
-    "thresholds accounts enabled dry_run account_thresholds return_margin",
-    defaults=({}, core.RETURN_MARGIN),
+    "thresholds accounts enabled dry_run account_thresholds return_margin never_use_file never_use_keys",
+    defaults=({}, core.RETURN_MARGIN, "", ()),
 )
 
 Runtime = namedtuple("Runtime", "paths store state_dir config")
 
 MISMATCH_KEY = "mismatch:"
+NEVER_USE_NOTICE = "never-use-list"
 
 DEFAULT_CONFIG = """\
 # Rotate when a limit group has less than this percent left.
@@ -57,6 +58,12 @@ ACCOUNTS=""
 
 ENABLED=1
 DRY_RUN=0                # 1 = log the decision, do not swap
+
+# Accounts never to swap onto, kept in a file you own. The file holds
+# KEY=value lines, and each key named here holds account names or emails,
+# separated by commas or spaces. Both unset: nothing is barred.
+# NEVER_USE_FILE=/path/to/file
+# NEVER_USE_KEYS="KEY_ONE KEY_TWO"
 """
 
 # Readings in a row under its thresholds before the active account is left for
@@ -261,9 +268,11 @@ def act_on(decision, runtime, active_id, limits, enrolled=(), now=None):
     )
     # A rotation resolves every open situation, so a record left behind would
     # silence it the next time it is real. A pane that sends no limits stays
-    # blind on the new account, so that record is kept.
+    # blind on the new account, so that record is kept. So is the never-use
+    # file's, which a rotation does not mend.
     notices = {
-        key: seen for key, seen in _read_notices(state_dir).items() if key.startswith("unreadable:")
+        key: seen for key, seen in _read_notices(state_dir).items()
+        if key.startswith("unreadable:") or key == NEVER_USE_NOTICE
     }
     notices[line] = _tried(shown)
     _write_notices(state_dir, notices)
@@ -448,6 +457,8 @@ def load_config(path):
     )
     flags = [_flag(settings.pop(key, None), key, default) for key, default in _FLAG_KEYS]
     accounts = shlex.split(settings.pop("ACCOUNTS", "") or "")
+    never_use_file = os.path.expanduser(settings.pop("NEVER_USE_FILE", "") or "")
+    never_use_keys = tuple(shlex.split(settings.pop("NEVER_USE_KEYS", "") or ""))
     if len(set(accounts)) != len(accounts):
         raise ValueError("ACCOUNTS lists the same account twice: %s" % " ".join(accounts))
 
@@ -475,6 +486,8 @@ def load_config(path):
         dry_run=flags[1],
         account_thresholds=account_thresholds,
         return_margin=return_margin,
+        never_use_file=never_use_file,
+        never_use_keys=never_use_keys,
     )
 
 
@@ -766,6 +779,7 @@ def decide(runtime=None):
             return 0
         enrolled = accounts.load(paths, config.accounts)
         per_account = _per_account(config, enrolled)
+        barred = _never_use(runtime)
         skips, forced = [], False
         confirmed = accounts.below_readings(paths, active) >= CONFIRMING_READINGS
         try:
@@ -776,6 +790,7 @@ def decide(runtime=None):
                     confirmed=confirmed,
                 ),
                 claude.pending_swap_target(paths, active),
+                barred,
             )
             skips = [_skip_note(enrolled, identifier, reason) for identifier, reason in skipped]
             # What an account that was passed over would reopen is no wait.
@@ -835,19 +850,52 @@ def decide(runtime=None):
     return 0
 
 
-def _unusable_reason(store, identifier, lenient=False):
-    """Why this account's saved login cannot be installed, or None. A missing
-    one is no use either; an unreadable keychain still raises. `lenient` is for
-    the account an interrupted swap was moving to: finishing it only writes the
-    identity, so a dead login is no reason, but a missing one still is, since
-    another account's swap finishes it just as well."""
+def _unusable_reason(store, identifier, lenient=False, barred=()):
+    """Why this account cannot be swapped onto, from local facts, or None: the
+    one `core.eligible` answer for its login and the never-use list. A missing
+    saved login is no use either; an unreadable keychain still raises.
+    `lenient` is for the account an interrupted swap was moving to: finishing
+    it only writes the identity, so a dead login is no reason, but a missing
+    one still is, since another account's swap finishes it just as well. The
+    windows are judged by the caller, which knows when a low account is still
+    the best there is."""
     blob = store.read_parked(identifier)
     if blob is None:
-        return "its saved login is missing"
-    return None if lenient else claude.unusable_login(blob)
+        login = "its saved login is missing"
+    else:
+        login = None if lenient else claude.unusable_login(blob)
+    return core.eligible(None, login, {}, datetime.now(timezone.utc), barred=identifier in barred)
 
 
-def _without_unusable(store, candidates, choose, finishing=None):
+def _log_problem_once(state_dir, key, problem):
+    """A problem is logged when it first appears and again only after it has
+    cleared, since this runs on every message of every pane."""
+    with _file_lock(os.path.join(state_dir, "notices.lock")) as held:
+        if not held:
+            return
+        notices = _read_notices(state_dir)
+        if problem and notices.get(key) != problem:
+            _log(state_dir, datetime.now(timezone.utc), problem)
+        if notices.get(key) != problem:
+            if problem:
+                notices[key] = problem
+            else:
+                notices.pop(key, None)
+            _write_notices(state_dir, notices)
+
+
+def _never_use(runtime):
+    """The ids of enrolled accounts on the never-use list. A file that cannot
+    be read, or lacks a key, is logged once and bars nobody."""
+    paths, _, state_dir, config = runtime
+    if not config.never_use_file or not config.never_use_keys:
+        return frozenset()
+    names, problem = accounts.never_use_names(config.never_use_file, config.never_use_keys)
+    _log_problem_once(state_dir, NEVER_USE_NOTICE, problem)
+    return frozenset(accounts.never_use_ids(paths, names))
+
+
+def _without_unusable(store, candidates, choose, finishing=None, barred=()):
     """What `choose(candidates)` decides, with any account it picks dropped
     and the choice made again while that account's parked login is no use,
     unless `finishing` names it. A
@@ -861,7 +909,7 @@ def _without_unusable(store, candidates, choose, finishing=None):
         if target is None:
             return decision, skipped
         # An interrupted swap to this account only needs its identity written.
-        reason = _unusable_reason(store, target, lenient=target == finishing)
+        reason = _unusable_reason(store, target, lenient=target == finishing, barred=barred)
         if reason is None:
             return decision, skipped
         skipped.append((target, reason))
@@ -869,7 +917,10 @@ def _without_unusable(store, candidates, choose, finishing=None):
 
 
 def _skip_note(enrolled, identifier, reason, verb="Skipped"):
-    return "%s %s: %s; log it in again with enrol" % (verb, _name_of(enrolled, identifier), reason)
+    name = _name_of(enrolled, identifier)
+    if reason.startswith("never-use"):
+        return "%s %s: it is on the never-use list" % (verb, name)
+    return "%s %s: %s; log it in again with enrol" % (verb, name, reason.partition(": ")[2] or reason)
 
 
 def _latest_reading(paths, active):
@@ -1206,7 +1257,8 @@ def swap(runtime=None, target=None, order="first"):
             chosen = next(entry for entry in enrolled if entry.id == next_id)
             try:
                 reason = _unusable_reason(
-                    store, chosen.id, lenient=chosen.id == claude.pending_swap_target(paths, active)
+                    store, chosen.id, lenient=chosen.id == claude.pending_swap_target(paths, active),
+                    barred=_never_use(runtime),
                 )
             except RuntimeError as refusal:
                 return _refuse_swap(str(refusal))
@@ -1235,6 +1287,7 @@ def swap(runtime=None, target=None, order="first"):
                         ),
                     ),
                     claude.pending_swap_target(paths, active),
+                    _never_use(runtime),
                 )
             except RuntimeError as refusal:
                 return _refuse_swap(str(refusal))

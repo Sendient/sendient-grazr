@@ -6,8 +6,22 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+### Changed
+
+- One local check, `core.eligible`, now decides whether an account may be
+  swapped onto, for the automatic path and for every swap key. Its reasons
+  (`no-login`, `refresh-expired`, `window-low`, `no-reading`, `never-use`) are
+  the same everywhere. It reads local facts only, makes no network call and
+  never renews a token. An expired access token with a valid refresh token is
+  still eligible.
+
 ### Added
 
+- `NEVER_USE_FILE` and `NEVER_USE_KEYS` in `config.env` name a file you keep
+  and the keys in it that list accounts to never swap onto. A barred account is
+  skipped by the automatic path and by `swap`, `swap_next` and `swap <name>`.
+  Unset, nothing is barred; a file that cannot be read bars nobody and is
+  logged once.
 - A second Herdr action, `wazum.grazr.swap_next`, swaps round-robin: to the
   next account after the active one in `ACCOUNTS` order, wrapping round, so
   repeated presses visit every account with headroom instead of trading the
