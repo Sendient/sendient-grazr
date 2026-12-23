@@ -395,6 +395,11 @@ because repainting one can jump it to the bottom.
 
 ## What it will not do
 
+- Make a network call, hold an API key, or type into a pane. A test reads
+  grazr's own source and fails on a network import, on any `herdr` call that is
+  not on its short list, and on one that sends text or keys to a pane. A swap
+  is also tested to change only the credential store, the label in Claude's
+  config and grazr's own state directory.
 - Act on a reading from an account it has left. A session keeps reporting the
   old account until its next request, and *grazr* tells those readings apart by
   the window's reset time and drops them.
@@ -454,6 +459,15 @@ A barred account is never swapped onto, by the automatic path or any key
 (`swap`, `swap_next`, `swap <name>`), and `grazr.log` says it was skipped
 because it is on the never-use list. A file that cannot be read, or that lacks
 a named key, bars nobody and is logged once; it never stops a swap on its own.
+
+If the label names the wrong account, swaps keep refusing until it is put
+right. `python3 grazr.py repair-label` does that: when exactly one enrolled
+account's saved login matches the live credential, it rewrites the label's
+account to that one, under Claude's config lock, and moves no credential. Other
+settings in the config are kept, apart from the caches Claude holds per account
+(plan and model access), which it fetches again. With no match, several matches
+or an unreadable saved login it changes nothing and says why, and with nothing
+wrong it says so. It never runs on its own.
 
 This cannot catch a login revoked on the server: it still looks valid on disk,
 and only Claude finds out when it tries to use it.

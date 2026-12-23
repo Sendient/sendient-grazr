@@ -5524,6 +5524,409 @@ class SkipDeadLoginTest(EnrolledPairFixture):
         self.assertIn("personal", printed)
 
 
+class SwapRefusalPinTests(EnrolledPairFixture):
+    """While the label and the live login disagree, no swap happens, and it
+    ends by itself once they agree. Pins what the README describes."""
+
+    MISMATCH = ("uuid-work", "work", "uuid-personal", "personal", "mismatch text")
+
+    def setUp(self):
+        super().setUp()
+        self.attempts = 0
+        self.write_account_snapshot("uuid-work", remaining=1)
+        self.write_below_readings(2)
+        self.raises = claude.LabelMismatch(*self.MISMATCH)
+
+    def record_rotation(self, *arguments, **keywords):
+        self.attempts += 1
+        return super().record_rotation(*arguments, **keywords)
+
+    def log(self):
+        with open(os.path.join(self.state_dir, "grazr.log")) as handle:
+            return handle.read()
+
+    def test_the_automatic_path_does_not_swap_while_the_label_disagrees(self):
+        self.invoke(grazr.decide)
+
+        self.assertEqual((self.attempts, self.rotations), (1, []))
+
+    def test_the_refusal_is_announced_once_and_checked_again_on_every_message(self):
+        for _ in range(3):
+            self.invoke(grazr.decide)
+
+        self.assertEqual(self.attempts, 3)
+        self.assertEqual(len(self.notices), 1)
+        self.assertEqual(self.log().count("mismatch text"), 1)
+
+    def test_the_refusal_ends_by_itself_once_they_agree(self):
+        self.invoke(grazr.decide)
+        self.raises = None
+
+        self.invoke(grazr.decide)
+
+        self.assertEqual(len(self.rotations), 1)
+
+    def test_swap_and_a_named_swap_refuse_with_the_same_reason(self):
+        _, first = self.invoke(grazr.swap)
+        _, named = self.invoke(lambda runtime: grazr.swap(runtime, "personal"))
+
+        for printed in (first, named):
+            self.assertIn("mismatch text", printed)
+        self.assertEqual(self.rotations, [])
+
+
+class SlotWritePinTests(unittest.TestCase):
+    """A swap writes the leaving account's slot and the live credential, and
+    nothing else; a refusal writes nothing."""
+
+    setUp = RotateTest.setUp
+    write_account = RotateTest.write_account
+    run_rotate = RotateTest.run_rotate
+    mislabelled = RotateTest.mislabelled
+    WORK_EXPIRY = RotateTest.WORK_EXPIRY
+    PERSONAL_EXPIRY = RotateTest.PERSONAL_EXPIRY
+
+    def add_third(self):
+        self.write_account("uuid-third", {"name": "third", "oauthAccount": {"accountUuid": "uuid-third"}})
+        self.store.parked["uuid-third"] = "PARKED-THIRD"
+
+    def test_a_swap_writes_only_the_leaving_slot_and_the_live_credential(self):
+        self.add_third()
+        before = dict(self.store.parked)
+
+        self.run_rotate()
+
+        self.assertEqual(
+            self.store.events,
+            [("write_parked", "uuid-work", "LIVE-WORK"), ("write_live", "PARKED-PERSONAL")],
+        )
+        self.assertEqual(
+            {key: value for key, value in self.store.parked.items() if key != "uuid-work"}, before
+        )
+
+    def test_a_label_that_names_another_account_is_refused_before_any_write(self):
+        self.add_third()
+        self.mislabelled(self.PERSONAL_EXPIRY, live_access="personal")
+        before = dict(self.store.parked)
+
+        with self.assertRaises(claude.LabelMismatch):
+            self.run_rotate()
+
+        self.assertEqual((self.store.events, self.store.parked), ([], before))
+
+    def test_a_signed_out_leaving_login_leaves_the_saved_copy_unchanged(self):
+        self.add_third()
+        good = _login(access="good")
+        self.store.live = SIGNED_OUT
+        self.store.parked["uuid-work"] = good
+        self.store.parked["uuid-personal"] = _login(access="p")
+
+        self.run_rotate()
+
+        self.assertEqual(self.store.parked["uuid-work"], good)
+        self.assertNotIn("uuid-work", [event[1] for event in self.store.events if event[0] == "write_parked"])
+
+
+class LabelRepairTests(unittest.TestCase):
+    setUp = RotateTest.setUp
+    write_account = RotateTest.write_account
+    mislabelled = RotateTest.mislabelled
+    identity = RotateTest.identity
+    WORK_EXPIRY = RotateTest.WORK_EXPIRY
+    PERSONAL_EXPIRY = RotateTest.PERSONAL_EXPIRY
+
+    def repair(self):
+        return claude.repair_label(self.paths, self.store)
+
+    def write_config(self, **extra):
+        with open(self.config_path, "w") as handle:
+            json.dump({"oauthAccount": {"accountUuid": "uuid-work"}, "projects": {"a": 1}, **extra}, handle)
+
+    def test_a_label_that_already_names_the_live_login_is_left_alone(self):
+        self.mislabelled(self.WORK_EXPIRY)
+
+        changed, message = self.repair()
+
+        self.assertFalse(changed)
+        self.assertIn("Nothing to do", message)
+
+    def test_one_match_rewrites_the_label_and_moves_no_credential(self):
+        self.mislabelled(self.PERSONAL_EXPIRY)
+        parked = dict(self.store.parked)
+
+        changed, message = self.repair()
+
+        self.assertTrue(changed)
+        self.assertEqual(self.identity(), "uuid-personal")
+        self.assertEqual((self.store.events, self.store.parked), ([], parked))
+        self.assertIn("personal", message)
+
+    def test_no_match_rewrites_nothing_and_says_why(self):
+        self.mislabelled(2_450_000_000_000)
+
+        changed, message = self.repair()
+
+        self.assertFalse(changed)
+        self.assertEqual(self.identity(), "uuid-work")
+        self.assertIn("No enrolled account matches", message)
+
+    def test_several_matches_rewrite_nothing_and_say_why(self):
+        self.write_account("uuid-third", {"name": "third", "oauthAccount": {"accountUuid": "uuid-third"}})
+        self.mislabelled(self.PERSONAL_EXPIRY)
+        self.store.parked["uuid-third"] = _login(access="third", refresh_at=self.PERSONAL_EXPIRY)
+
+        changed, message = self.repair()
+
+        self.assertFalse(changed)
+        self.assertEqual(self.identity(), "uuid-work")
+        self.assertIn("personal", message)
+        self.assertIn("third", message)
+
+    def test_other_content_of_the_config_is_kept(self):
+        self.write_config(theme="dark", nested={"keep": [1, 2]})
+        self.mislabelled(self.PERSONAL_EXPIRY)
+
+        self.repair()
+
+        with open(self.config_path) as handle:
+            config = json.load(handle)
+        self.assertEqual(
+            (config["projects"], config["theme"], config["nested"]), ({"a": 1}, "dark", {"keep": [1, 2]})
+        )
+
+    def test_a_label_moved_meanwhile_is_compared_again_once(self):
+        self.mislabelled(self.PERSONAL_EXPIRY)
+        real = claude._config_lock
+        calls = []
+
+        def moving(path):
+            if not calls:
+                calls.append(1)
+                with open(self.config_path, "w") as handle:
+                    json.dump({"oauthAccount": {"accountUuid": "uuid-personal"}}, handle)
+            return real(path)
+
+        with mock.patch.object(claude, "_config_lock", moving):
+            changed, message = self.repair()
+
+        self.assertFalse(changed)
+        self.assertIn("Nothing to do", message)
+
+    def test_the_command_reports_nothing_to_do_and_exits_zero(self):
+        self.mislabelled(self.WORK_EXPIRY)
+        state_dir = os.path.join(self.directory, "state")
+        os.mkdir(state_dir)
+        runtime = grazr.Runtime(self.paths, self.store, state_dir, grazr.Config({}, [], True, False, {}))
+        printed = io.StringIO()
+
+        with contextlib.redirect_stdout(printed):
+            code = grazr.repair_label(runtime)
+
+        self.assertEqual(code, 0)
+        self.assertIn("Nothing to do", printed.getvalue())
+
+    def test_the_command_line_runs_repair_label(self):
+        with mock.patch.object(grazr, "repair_label", return_value=0) as command:
+            self.assertEqual(grazr.main(["grazr.py", "repair-label"]), 0)
+
+        command.assert_called_once_with()
+
+
+class SwapMarkerPinTests(unittest.TestCase):
+    setUp = RotateTest.setUp
+    write_account = RotateTest.write_account
+    run_rotate = RotateTest.run_rotate
+    identity = RotateTest.identity
+    crash_at = RotateTest.crash_at
+    WORK_EXPIRY = RotateTest.WORK_EXPIRY
+    PERSONAL_EXPIRY = RotateTest.PERSONAL_EXPIRY
+
+    def marker_path(self):
+        return os.path.join(self.accounts_dir, claude.SWAP_MARKER)
+
+    def interrupted(self):
+        """Work to personal, killed after the credential moved."""
+        self.store.live = _login(access="work", refresh_at=self.WORK_EXPIRY)
+        self.store.parked["uuid-personal"] = _login(access="personal", refresh_at=self.PERSONAL_EXPIRY)
+        with self.crash_at("_merge_oauth_account"):
+            with self.assertRaises(OSError):
+                self.run_rotate()
+
+    def test_a_marker_from_a_dead_process_is_resumed_with_its_own_accounts_and_cleared(self):
+        self.interrupted()
+        self.write_account("uuid-third", {"name": "third", "oauthAccount": {"accountUuid": "uuid-third"}})
+        self.store.parked["uuid-third"] = "PARKED-THIRD"
+
+        with self.assertRaises(RuntimeError) as finished:
+            claude.rotate(self.paths, self.store, "uuid-work", "uuid-third", None)
+
+        self.assertIn("personal", str(finished.exception))
+        self.assertEqual(self.identity(), "uuid-personal")
+        self.assertFalse(os.path.exists(self.marker_path()))
+
+    def test_a_marker_whose_target_slot_has_gone_is_refused_and_kept(self):
+        self.interrupted()
+        del self.store.parked["uuid-personal"]
+        self.store.events.clear()
+
+        with self.assertRaises(RuntimeError):
+            self.run_rotate()
+
+        self.assertEqual(self.store.events, [])
+        self.assertTrue(os.path.exists(self.marker_path()))
+
+    def test_a_live_login_matching_neither_side_is_refused_and_the_marker_kept(self):
+        self.interrupted()
+        self.store.live = _login(access="stranger", refresh_at=2_450_000_000_000)
+        self.store.events.clear()
+
+        with self.assertRaises(RuntimeError) as refused:
+            self.run_rotate()
+
+        self.assertIn("neither account", str(refused.exception))
+        self.assertEqual(self.store.events, [])
+        self.assertTrue(os.path.exists(self.marker_path()))
+
+    def test_a_resume_that_is_itself_interrupted_is_completed_by_the_next_run(self):
+        self.interrupted()
+        with self.crash_at("_merge_oauth_account"):
+            with self.assertRaises(OSError):
+                self.run_rotate()
+        self.assertTrue(os.path.exists(self.marker_path()))
+
+        self.run_rotate()
+
+        self.assertEqual(self.identity(), "uuid-personal")
+        self.assertFalse(os.path.exists(self.marker_path()))
+
+    def test_the_marker_holds_account_ids_and_digests_and_no_credential_bytes(self):
+        self.interrupted()
+
+        with open(self.marker_path()) as handle:
+            raw = handle.read()
+        marker = json.loads(raw)
+
+        self.assertLessEqual(set(marker), {"active", "next", "leaving", "kept", "arrives"})
+        self.assertRegex(marker["leaving"], "^[0-9a-f]{64}$")
+        for token in ("work", "personal", "a-token", "r-token"):
+            self.assertNotIn('"%s"' % token, raw)
+        self.assertNotIn("accessToken", raw)
+        self.assertNotIn("refreshToken", raw)
+
+
+class EthosGuardTests(EnrolledPairFixture):
+    """grazr makes no API call, injects no key and types into no pane. A scan
+    of its own source keeps that true as code is added."""
+
+    NETWORK = {"socket", "urllib", "http", "ssl", "requests", "ftplib", "smtplib"}
+    # Every herdr subcommand grazr may run. Adding one belongs in review.
+    HERDR_ALLOWED = {
+        ("notification", "show"), ("pane", "report-metadata"), ("agent", "list"),
+        ("pane", "get"), ("pane", "read"), ("server", "reload-config"),
+    }
+    WRITES_INTO_A_PANE = {"send-text", "send-keys", "send-key", "send-input"}
+    # Built from a variable on purpose: the herdr wrapper (its callers are
+    # checked) and the user's own previous status line.
+    DYNAMIC_ALLOWED = {"_herdr", "_previous_bar"}
+
+    def modules(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        for name in sorted(os.listdir(here)):
+            if name.endswith(".py") and not name.startswith("test_"):
+                with open(os.path.join(here, name)) as handle:
+                    yield name, handle.read()
+
+    def banned_imports(self, source):
+        import ast
+
+        found = set()
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                found |= {alias.name.split(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                found.add(node.module.split(".")[0])
+        return found & self.NETWORK
+
+    def subprocess_problems(self, source):
+        import ast
+
+        problems = []
+        calls = []
+
+        def collect(node, enclosing):
+            for child in ast.iter_child_nodes(node):
+                inner = child.name if isinstance(child, ast.FunctionDef) else enclosing
+                if isinstance(child, ast.Call):
+                    calls.append((child, enclosing))
+                collect(child, inner)
+
+        collect(ast.parse(source), "")
+        for node, name in calls:
+            callee = ast.unparse(node.func)
+            strings = {
+                child.value for child in ast.walk(node)
+                if isinstance(child, ast.Constant) and isinstance(child.value, str)
+            }
+            if strings & self.WRITES_INTO_A_PANE:
+                problems.append("%s writes into a pane" % callee)
+            if callee == "_herdr":
+                words = [arg.value for arg in node.args[1:3] if isinstance(arg, ast.Constant)]
+                if len(words) != 2 or tuple(words) not in self.HERDR_ALLOWED:
+                    problems.append("_herdr call %s is not allow-listed" % ast.unparse(node)[:60])
+            elif callee in ("subprocess.run", "subprocess.Popen", "spawn", "self._spawn"):
+                first = node.args[0] if node.args else None
+                if isinstance(first, ast.List):
+                    head = first.elts[0] if first.elts else None
+                    rest = first.elts[1:3]
+                    # `[herdr, *arguments]` is the wrapper: its callers are checked above.
+                    if isinstance(head, ast.Name) and head.id == "herdr" and not any(
+                        isinstance(e, ast.Starred) for e in rest
+                    ):
+                        words = tuple(e.value for e in rest if isinstance(e, ast.Constant))
+                        if words not in self.HERDR_ALLOWED:
+                            problems.append("herdr call %s is not allow-listed" % (words,))
+                elif name not in self.DYNAMIC_ALLOWED:
+                    problems.append("%s in %s has an argument list that cannot be read" % (callee, name or "module"))
+        return problems
+
+    def test_no_module_imports_a_network_client(self):
+        for name, source in self.modules():
+            with self.subTest(module=name):
+                self.assertEqual(self.banned_imports(source), set())
+        self.assertEqual(self.banned_imports("import urllib.request\nfrom http import client"), {"urllib", "http"})
+
+    def test_herdr_is_only_asked_for_what_is_allow_listed_and_never_types_into_a_pane(self):
+        for name, source in self.modules():
+            with self.subTest(module=name):
+                self.assertEqual(self.subprocess_problems(source), [])
+        seeded = 'def tag(spawn):\n    _herdr(spawn, "pane", "send-text", "p1", "go")\n'
+        self.assertTrue(self.subprocess_problems(seeded))
+        dynamic = "def run(spawn, argv):\n    spawn(argv)\n"
+        self.assertTrue(self.subprocess_problems(dynamic))
+
+    def files_under(self, root):
+        found = {}
+        for directory, _, names in os.walk(root):
+            for name in names:
+                path = os.path.join(directory, name)
+                with open(path, "rb") as handle:
+                    found[path] = hashlib.sha256(handle.read()).hexdigest()
+        return found
+
+    def test_a_swap_changes_only_the_store_the_label_and_the_state_directory(self):
+        before = self.files_under(self.directory)
+
+        code, _ = self.invoke(grazr.swap)
+
+        after = self.files_under(self.directory)
+        touched = {path for path in set(before) | set(after) if before.get(path) != after.get(path)}
+        allowed = (self.state_dir + os.sep, os.path.join(self.claude_dir, ".claude.json"))
+        self.assertEqual(code, 0)
+        self.assertTrue(touched)
+        for path in touched:
+            self.assertTrue(path.startswith(allowed), path)
+
+
 class ReserveEndsWithTheWeekTest(unittest.TestCase):
     NOW = datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
 

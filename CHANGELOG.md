@@ -17,6 +17,9 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `repair-label` makes the label in Claude's config name the account whose
+  saved login matches the live credential, when exactly one does. It is a
+  command, never automatic, and moves no credential.
 - `NEVER_USE_FILE` and `NEVER_USE_KEYS` in `config.env` name a file you keep
   and the keys in it that list accounts to never swap onto. A barred account is
   skipped by the automatic path and by `swap`, `swap_next` and `swap <name>`.
@@ -26,6 +29,9 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   next account after the active one in `ACCOUNTS` order, wrapping round, so
   repeated presses visit every account with headroom instead of trading the
   first two. `swap` is unchanged, and so is `swap <account>`.
+- Tests pinning the label refusal, which slots a swap writes, the resume of an
+  interrupted swap, and grazr's own limits (no network imports, an allow-list
+  of herdr calls, nothing typed into a pane, and which files a swap touches).
 - Tests pinning the rotation decision: the two-reading damping, the preference
   for a week that ends sooner, the ten-point fallback margin and the rotation
   lock.

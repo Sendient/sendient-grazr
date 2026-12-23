@@ -428,6 +428,42 @@ def _check_label(paths, active_id, live, saved, unreadable=frozenset()):
     return None
 
 
+def repair_label(paths, store):
+    """Make the label in the config name the account whose saved login matches
+    the live credential, when exactly one does. Returns (changed, message);
+    nothing is rewritten on no match, several matches, or a slot that could not
+    be read, and no credential moves. Only the identity block changes. The
+    config is re-read under its lock, and a label that moved meanwhile re-runs
+    the comparison once."""
+    live = store.read_live()
+    if live is None:
+        return False, "There is no live login, so there is nothing to compare the label with"
+    for _ in range(2):
+        saved, unreadable = _saved_logins(paths, store, None, None)
+        matched = [entry for entry, blob in saved if _belongs_to(live, blob)]
+        if unreadable:
+            return False, "Could not read the saved login of %s, so grazr is leaving the label alone" % ", ".join(
+                _name_of_account(paths, identifier) for identifier in sorted(unreadable)
+            )
+        if not matched:
+            return False, "No enrolled account matches the live login, so grazr is leaving the label alone"
+        if len(matched) > 1:
+            return False, "The live login matches %s, so grazr cannot tell which account it is and is leaving the label alone" % (
+                ", ".join(entry.name for entry in matched)
+            )
+        account = matched[0]
+        labelled = active_account(paths)
+        if labelled == account.id:
+            return False, "Nothing to do: the label already names %s" % account.name
+        with _config_lock(paths.config_path):
+            if active_account(paths) == labelled:
+                _merge_oauth_account(paths.config_path, accounts.read(paths, account.id)["oauthAccount"])
+                return True, "The label named %s but the live login is %s's, so it now names %s" % (
+                    _name_of_account(paths, labelled) if labelled else "no account", account.name, account.name
+                )
+    return False, "The label changed while grazr was repairing it, so it is leaving it alone. Run it again"
+
+
 def _name_of_account(paths, identifier):
     try:
         return accounts.read(paths, identifier).get("name", identifier)
