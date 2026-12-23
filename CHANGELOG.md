@@ -4,6 +4,18 @@ Notable changes to *grazr*, newest first. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the versions
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- A second Herdr action, `wazum.grazr.swap_next`, swaps round-robin: to the
+  next account after the active one in `ACCOUNTS` order, wrapping round, so
+  repeated presses visit every account with headroom instead of trading the
+  first two. `swap` is unchanged, and so is `swap <account>`.
+- Tests pinning the rotation decision: the two-reading damping, the preference
+  for a week that ends sooner, the ten-point fallback margin and the rotation
+  lock.
+
 ## 0.6.1-sendient.3 - 2026-12-21
 
 ### Changed

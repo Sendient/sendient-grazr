@@ -219,6 +219,68 @@ class UnconfirmedReadingTest(unittest.TestCase):
         )
 
 
+class DecisionPinTests(unittest.TestCase):
+    """Pins the rotation decision the README describes, so later work cannot
+    change it unnoticed."""
+
+    def test_two_low_readings_in_a_row_are_needed_before_leaving_an_account(self):
+        low = [limit(group="session", remaining=5)]
+        spare = account("spare", snapshot=[limit(group="session", remaining=90)])
+
+        self.assertEqual(decide(low, "work", [spare], NOW, THRESHOLDS, confirmed=False), "stay")
+        self.assertEqual(decide(low, "work", [spare], NOW, THRESHOLDS, confirmed=True), ("rotate", "spare"))
+
+    def test_a_week_that_ends_sooner_is_gone_back_for_only_with_the_return_margin_to_spare(self):
+        week = [limit(group="weekly", remaining=98, resets_at=NOW + timedelta(days=7))]
+
+        def other(days, remaining):
+            snap = [limit(group="weekly", remaining=remaining, resets_at=NOW + timedelta(days=days))]
+            return account("other", snapshot=snap)
+
+        self.assertEqual(core.RETURN_MARGIN, 10)
+        self.assertEqual(decide(week, "work", [other(9, 90)], NOW, THRESHOLDS), "stay")
+        self.assertEqual(decide(week, "work", [other(2, 29)], NOW, THRESHOLDS), "stay")
+        self.assertEqual(decide(week, "work", [other(2, 30)], NOW, THRESHOLDS), ("rotate", "other"))
+
+    def test_the_ten_point_fallback_margin_decides_between_two_low_accounts(self):
+        low = [limit(group="session", remaining=2)]
+
+        def better(remaining):
+            return account("other", snapshot=[limit(group="session", remaining=remaining)])
+
+        self.assertEqual(core.FALLBACK_MARGIN, 10)
+        self.assertEqual(decide(low, "work", [better(11)], NOW, THRESHOLDS), "exhausted")
+        self.assertEqual(decide(low, "work", [better(12)], NOW, THRESHOLDS), ("rotate", "other"))
+
+    def test_a_second_swap_while_the_rotation_lock_is_held_reports_busy(self):
+        with tempfile.TemporaryDirectory() as state_dir:
+            with grazr._rotation_lock(state_dir) as first, grazr._rotation_lock(state_dir) as second:
+                self.assertEqual((first, second), (True, False))
+
+
+class NextInOrderTest(unittest.TestCase):
+    def accounts(self, *snapshots):
+        return [account(name, snapshot=snap) for name, snap in zip("ABC", snapshots)]
+
+    def test_it_returns_the_next_account_after_the_active_one(self):
+        self.assertEqual(core.next_in_order("A", self.accounts(None, None, None), NOW, THRESHOLDS), "B")
+
+    def test_it_wraps_round_to_the_first(self):
+        self.assertEqual(core.next_in_order("C", self.accounts(None, None, None), NOW, THRESHOLDS), "A")
+
+    def test_it_skips_an_account_below_its_thresholds(self):
+        spent = [limit(group="session", remaining=1)]
+        self.assertEqual(core.next_in_order("A", self.accounts(None, spent, None), NOW, THRESHOLDS), "C")
+
+    def test_it_returns_none_when_only_the_active_account_is_eligible(self):
+        spent = [limit(group="session", remaining=1)]
+        self.assertIsNone(core.next_in_order("A", self.accounts(None, spent, spent), NOW, THRESHOLDS))
+        self.assertIsNone(core.next_in_order("A", self.accounts(None), NOW, THRESHOLDS))
+
+    def test_an_active_account_outside_the_list_starts_from_the_first(self):
+        self.assertEqual(core.next_in_order("Z", self.accounts(None, None, None), NOW, THRESHOLDS), "A")
+
+
 class ExpiringSoonerTest(unittest.TestCase):
     """A weekly window's leftover is lost at its reset. So once the active
     account's week is fresh, an account whose week ends sooner goes first."""
@@ -3553,6 +3615,92 @@ class SwapTest(EnrolledPairFixture):
             grazr.main(["grazr.py", "swap"])
 
         self.assertEqual(swap.call_args_list, [mock.call(target="personal"), mock.call()])
+
+
+class RoundRobinTests(EnrolledPairFixture):
+    """`swap_next` walks ACCOUNTS in order; `swap` keeps taking the first
+    account with headroom."""
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(self.state_dir, "accounts", "uuid-spare.json"), "w") as f:
+            json.dump({"name": "spare", "oauthAccount": {"accountUuid": "uuid-spare"}}, f)
+        self.parked["uuid-spare"] = _login()
+        self.write_config('ACCOUNTS="work personal spare"\n')
+
+    def targets(self):
+        return [rotation[3] for rotation in self.rotations]
+
+    def test_the_manifest_declares_both_actions(self):
+        import tomllib
+
+        with open(os.path.join(os.path.dirname(grazr.__file__), "herdr-plugin.toml"), "rb") as handle:
+            actions = {entry["id"]: entry["command"] for entry in tomllib.load(handle)["actions"]}
+
+        self.assertEqual(actions["swap"], ["python3", "grazr.py", "swap"])
+        self.assertEqual(actions["swap_next"], ["python3", "grazr.py", "swap_next"])
+
+    def test_both_entry_points_choose_differently_from_the_second_account(self):
+        self.write_login("uuid-personal")
+
+        self.invoke(grazr.swap)
+        self.invoke(grazr.swap_next)
+
+        self.assertEqual(self.targets(), ["uuid-work", "uuid-spare"])
+
+    def test_three_presses_from_the_first_visit_b_c_a(self):
+        for active in ("uuid-work", "uuid-personal", "uuid-spare"):
+            self.write_login(active)
+            code, _ = self.invoke(grazr.swap_next)
+            self.assertEqual(code, 0)
+
+        self.assertEqual(self.targets(), ["uuid-personal", "uuid-spare", "uuid-work"])
+
+    def test_it_honours_dry_run_and_logs_like_swap(self):
+        self.write_config('ACCOUNTS="work personal spare"\nDRY_RUN=1\n')
+
+        code, printed = self.invoke(grazr.swap_next)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(self.rotations, [])
+        self.assertIn("DRY_RUN: would rotate work -> personal", printed)
+        with open(os.path.join(self.state_dir, "grazr.log")) as handle:
+            self.assertIn("DRY_RUN: would rotate work -> personal", handle.read())
+
+    def test_it_toasts_the_rotation_like_swap(self):
+        code, printed = self.invoke(grazr.swap_next)
+
+        self.assertEqual(code, 0)
+        self.assertIn("Rotated work -> personal", printed)
+        self.assertEqual(self.tags, ["personal"])
+
+    def test_it_waits_its_turn_on_the_rotation_lock(self):
+        held = open(os.path.join(self.state_dir, "rotate.lock"), "w")
+        self.addCleanup(held.close)
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        code, printed = self.invoke(grazr.swap_next)
+
+        self.assertEqual(code, 1)
+        self.assertEqual(self.rotations, [])
+        self.assertIn("Busy", printed)
+
+    def test_it_refuses_with_the_earliest_reset_when_nothing_is_eligible(self):
+        reset = (datetime.now(timezone.utc) + timedelta(hours=3)).replace(second=0, microsecond=0)
+        self.write_account_snapshot("uuid-personal", remaining=0, resets_at=reset)
+        self.write_account_snapshot("uuid-spare", remaining=0, resets_at=reset + timedelta(hours=1))
+
+        code, printed = self.invoke(grazr.swap_next)
+
+        self.assertEqual(code, 1)
+        self.assertEqual(self.rotations, [])
+        self.assertIn("Nothing to swap to, earliest reset %s" % clock(reset), printed)
+
+    def test_the_command_line_runs_swap_next(self):
+        with mock.patch.object(grazr, "swap_next", return_value=0) as swap_next:
+            self.assertEqual(grazr.main(["grazr.py", "swap_next"]), 0)
+
+        swap_next.assert_called_once_with()
 
 
 class StatuslineTest(EnrolledPairFixture):
