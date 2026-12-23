@@ -3632,7 +3632,10 @@ class RoundRobinTests(EnrolledPairFixture):
         return [rotation[3] for rotation in self.rotations]
 
     def test_the_manifest_declares_both_actions(self):
-        import tomllib
+        try:
+            import tomllib
+        except ImportError:
+            self.skipTest("tomllib is in the standard library from Python 3.11")
 
         with open(os.path.join(os.path.dirname(grazr.__file__), "herdr-plugin.toml"), "rb") as handle:
             actions = {entry["id"]: entry["command"] for entry in tomllib.load(handle)["actions"]}
@@ -6091,6 +6094,9 @@ class HintsFileTests(EnrolledPairFixture):
         document.update(overrides)
         with open(os.path.join(self.state_dir, "oracle-hints.json"), "w") as handle:
             json.dump(document, handle)
+        # the file's own time is the time the document says, so a run under a shifted clock sees a fresh file
+        written = datetime.now(timezone.utc).timestamp()
+        os.utime(handle.name, (written, written))
 
     log = ArrivalCheckTests.log
 
@@ -6134,12 +6140,12 @@ class HintsFileTests(EnrolledPairFixture):
     def test_a_reading_is_used_only_when_newer_than_the_accounts_own(self):
         self.hints({"personal": {"reading": self.low_reading()}})
         path = os.path.join(self.state_dir, "accounts", "uuid-personal.json")
-        later = time.time() + 3600
+        later = datetime.now(timezone.utc).timestamp() + 3600
         os.utime(path, (later, later))
         code, _ = self.invoke(grazr.swap)
         self.assertEqual((code, len(self.rotations)), (0, 1), "its own record is newer, so the advice is not used")
         self.rotations.clear()
-        earlier = time.time() - 3600
+        earlier = datetime.now(timezone.utc).timestamp() - 3600
         os.utime(path, (earlier, earlier))
 
         code, _ = self.invoke(grazr.swap)
