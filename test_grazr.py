@@ -3634,7 +3634,9 @@ class RoundRobinTests(EnrolledPairFixture):
     def test_the_manifest_declares_both_actions(self):
         try:
             import tomllib
-        except ImportError:
+        except ModuleNotFoundError as error:
+            if error.name != "tomllib":
+                raise
             self.skipTest("tomllib is in the standard library from Python 3.11")
 
         with open(os.path.join(os.path.dirname(grazr.__file__), "herdr-plugin.toml"), "rb") as handle:
