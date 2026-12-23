@@ -471,55 +471,8 @@ settings in the config are kept, apart from the caches Claude holds per account
 or an unreadable saved login it changes nothing and says why, and with nothing
 wrong it says so. It never runs on its own.
 
-### A login revoked on the server
-
-A login can be revoked on the server and still look valid on disk, so nothing
-local shows it. A swap onto one signs every open pane out ("Please run
-/login"), and it has happened. Two guards are in force:
-
-- **Arrival check.** A swap records where it came from and when. The first
-  status-line reading from the new account proves the login works, and the
-  record is cleared (`grazr.log` says "arrived"). If none comes within
-  `ARRIVAL_WAIT` minutes (1 to 120, default 10; 0 turns the check off), the
-  next thing *grazr* runs swaps back to the account it left, if that can take
-  over, and marks the new one as needing a login. The mark keeps it out of
-  every later choice until you enrol it again, and `status` shows it. If the
-  account it left cannot take over, *grazr* stays and says so. A swap back is
-  not itself checked, so it cannot loop.
-- **Advice.** See the next section.
-
-There is no timer: "the next thing *grazr* runs" is any pane's status line
-(whatever its payload carries), a decision, or a swap key. If every open pane is
-dead and none runs a status line, nothing runs the check until you press the
-swap key. Whether Claude runs the status line in a pane whose login has been
-revoked has not been verified.
-
-### Advice from outside
-
-*grazr* makes no network call and runs no probe of its own. A separate usage
-monitor may leave advice in `oracle-hints.json` in *grazr*'s state directory,
-which *grazr* only reads:
-
-```json
-{"version": 1, "written_at": "2026-12-23T10:00:00+00:00",
- "accounts": {"personal": {"needs_login": true,
-                           "reading": [{"kind": "session", "scope": null, "group": "session",
-                                        "remaining": 12, "resets_at": "2026-12-23T14:00:00+00:00"}]}}}
-```
-
-Accounts are named by their `enrol` name or id. `needs_login: true` keeps that
-account out of every choice, like the arrival mark. A `reading` (the shape *grazr* keeps for each account) is used only if the file
-is newer than *grazr*'s own record of that account. Advice never clears a mark *grazr* set, never
-triggers a swap, and never writes anything. Only those two fields are kept; any
-other key, such as a token, is dropped unread. The writer should write the file
-atomically. A file older than `HINTS_MAX_AGE` minutes (default 30), larger than
-64 KiB, malformed, of another `version` or unreadable is ignored whole and
-logged once, and *grazr* behaves exactly as with no file.
-
-### Where *grazr* ends
-
-*grazr* decides and swaps, from local facts. Anything outside it may only
-advise through the file above and never swaps.
+This cannot catch a login revoked on the server: it still looks valid on disk,
+and only Claude finds out when it tries to use it.
 
 ## Policy
 

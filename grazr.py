@@ -260,7 +260,7 @@ def act_on(decision, runtime, active_id, limits, enrolled=(), now=None, arrival=
     accounts.mark_first_reading_due(paths, next_id)
     now = now or datetime.now(timezone.utc)
     if arrival and config.arrival_wait:
-        _write_arrival(state_dir, next_id, active_id, now, enrolled)
+        _write_arrival(paths, state_dir, next_id, active_id, now, enrolled)
     _settle_pending_moves(runtime, now)
     per_account = _per_account(config, enrolled)
     own = core.thresholds_of(active_id, config.thresholds, per_account)
@@ -610,14 +610,19 @@ def statusline(runtime=None, payload=None, spawn=subprocess.run, detach=None):
 
     if not config.enabled:
         return 0
-    if _arrival_due(state_dir, config, datetime.now(timezone.utc)):
-        # Whatever this payload carries, even none: a dead login is silent.
-        (detach or (lambda: _detach_decide(state_dir)))()
+    due = _arrival_due(state_dir, config, datetime.now(timezone.utc))
+
+    def overdue():
+        # A payload with no usable reading from the target, even none at all:
+        # a dead login is silent. A good reading from it is an arrival, however late.
+        if due:
+            (detach or (lambda: _detach_decide(state_dir)))()
         return 0
+
     limits = claude.statusline_limits(payload)
     if limits is None:
         _warn_unreadable(state_dir, payload)
-        return 0
+        return overdue()
     _disarm_unreadable(state_dir, payload)
     active = claude.active_account(paths)
     if active is None:
@@ -625,7 +630,7 @@ def statusline(runtime=None, payload=None, spawn=subprocess.run, detach=None):
         return 0
     enrolled = accounts.load(paths, [])
     if _left_behind(limits, active, enrolled, accounts.first_reading_due(paths, active)):
-        return 0
+        return overdue()
     now = datetime.now(timezone.utc)
     _note_arrival(state_dir, active, now, _name_of(enrolled, active))
     with _file_lock(os.path.join(state_dir, "readings.lock"), wait=True):
@@ -676,16 +681,21 @@ def _arrival_path(state_dir):
     return os.path.join(state_dir, ARRIVAL_PENDING)
 
 
-def _write_arrival(state_dir, target, previous, now, enrolled):
+def _write_arrival(paths, state_dir, target, previous, now, enrolled):
     """What a swap leaves for its first reading to prove it worked."""
     resets = sorted({
         limit.resets_at.isoformat()
         for entry in enrolled if entry.id == target and isinstance(entry.snapshot, list)
         for limit in entry.snapshot if limit.resets_at
     })
+    # Any reading recorded for the target later changes its file, whichever pane sent it.
+    try:
+        seen = os.stat(os.path.join(paths.accounts_dir, target + ".json")).st_mtime_ns
+    except OSError:
+        seen = None
     atomic.write(
         _arrival_path(state_dir),
-        json.dumps({"target": target, "previous": previous, "at": now.isoformat(), "resets": resets}),
+        json.dumps({"target": target, "previous": previous, "at": now.isoformat(), "resets": resets, "seen": seen}),
     )
 
 
@@ -737,6 +747,14 @@ def _expire_arrival(runtime, now):
         _clear_arrival(state_dir)
         return None
     if not _arrival_due(state_dir, config, now):
+        return None
+    try:
+        recorded = os.stat(os.path.join(paths.accounts_dir, active + ".json")).st_mtime_ns
+    except OSError:
+        recorded = None
+    if pending.get("seen") is not None and recorded != pending["seen"]:
+        # Another pane's reading was recorded for it since the swap.
+        _note_arrival(state_dir, active, now, _name_of(accounts.load(paths, []), active))
         return None
     enrolled = _enrolled(runtime, [], now)
     target, previous = pending["target"], next((e for e in enrolled if e.id == pending["previous"]), None)

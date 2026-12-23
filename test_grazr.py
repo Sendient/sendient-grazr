@@ -6008,6 +6008,27 @@ class ArrivalCheckTests(EnrolledPairFixture):
         self.assertIn("cannot take over", self.log())
         self.assertEqual(len(self.notices), 1)
 
+    def test_a_good_reading_from_the_target_is_an_arrival_even_after_the_wait_has_run_out(self):
+        self.swapped(age_minutes=30)
+        triggered = []
+
+        self.statusline(self.personal_resets, detach=lambda: triggered.append(1))
+        self.invoke(grazr.decide)
+
+        self.assertEqual((triggered, self.rotations), ([], []))
+        self.assertNotIn("needs_login", self.personal())
+        self.assertIn("personal arrived", self.log())
+
+    def test_a_reading_another_pane_recorded_since_the_swap_counts_as_the_arrival(self):
+        self.swapped(age_minutes=30)
+        accounts.record_snapshot(self.runtime().paths, "uuid-personal", [limit(group="session", remaining=70)])
+
+        self.invoke(grazr.decide)
+
+        self.assertEqual(self.rotations, [])
+        self.assertNotIn("needs_login", self.personal())
+        self.assertFalse(os.path.exists(self.pending_path()))
+
     def test_a_status_line_with_no_limits_triggers_the_swap_back_once_the_wait_is_over(self):
         self.swapped(age_minutes=11)
         triggered = []
