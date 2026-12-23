@@ -62,7 +62,7 @@ jobs:
                       return real.now(tz) + _shift
 
               datetime.datetime = Shifted
-              for name in [n for n in list(sys.modules) if n in ("test_grazr", "grazr", "claude", "core")]:
+              for name in [n for n in list(sys.modules) if n in ("test_grazr", "grazr", "claude", "core", "accounts", "stores", "atomic")]:
                   del sys.modules[name]
               import test_grazr
 
@@ -106,6 +106,7 @@ jobs:
           assert sorted(action["id"] for action in manifest["actions"]) == [
               "install",
               "swap",
+              "swap_next",
               "tag",
               "uninstall",
           ]
